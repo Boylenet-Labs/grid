@@ -13,11 +13,15 @@ from grid.model import (
     GridValueError,
     NodeTelemetry,
     RunningJob,
+    TelemetryHistory,
     TelemetrySnapshot,
     Topology,
+    UPSHistoryPoint,
     UPSTelemetry,
+    estimate_node_wall_power,
     optional_finite,
     require_finite,
+    ups_input_power_w,
 )
 from grid.solver import (
     assess_circuit,
@@ -223,7 +227,7 @@ def _recompute_ups_power(
     active_jobs: list[RunningJob],
     extra_w: float,
 ) -> float:
-    spec = topology.ups_units[ups_id]
+    """Return UPS output active watts (matching ups.realpower output-side semantics)."""
     downstream = 0.0
     for node in topology.nodes.values():
         matched = False
@@ -242,7 +246,7 @@ def _recompute_ups_power(
             downstream += (
                 node.idle_baseline_w + compute_node_jobs_power(topology, node.id, active_jobs)
             ) * eff_share
-    return (downstream / spec.passthrough_efficiency) + extra_w
+    return downstream + extra_w
 
 
 def simulate_scenario(topology: Topology, scenario: dict[str, Any]) -> SimulationReport:
@@ -317,7 +321,12 @@ def simulate_scenario(topology: Topology, scenario: dict[str, Any]) -> Simulatio
 
     # Active jobs table.
     sim_jobs: dict[str, _SimJob] = {}
-    for raw_job in scenario.get("initial_running_jobs", ()):
+    init_jobs_raw = scenario.get("initial_running_jobs", ())
+    if not isinstance(init_jobs_raw, (list, tuple)):
+        raise GridValueError("scenario.initial_running_jobs must be a list")
+    for idx, raw_job in enumerate(init_jobs_raw):
+        if not isinstance(raw_job, dict):
+            raise GridValueError(f"scenario.initial_running_jobs[{idx}] must be an object")
         rj = RunningJob.from_dict(raw_job)
         dur = optional_finite(
             raw_job.get("duration_s"),
@@ -406,13 +415,61 @@ def simulate_scenario(topology: Topology, scenario: dict[str, Any]) -> Simulatio
                     counts[feed.circuit_id] = counts.get(feed.circuit_id, 0) + 1
         return counts
 
+    ups_history_buf: dict[str, list[UPSHistoryPoint]] = {uid: [] for uid in topology.ups_units}
+    stale_epochs_buf: dict[str, list[float]] = {uid: [] for uid in topology.ups_units}
+
+    def _build_history() -> TelemetryHistory:
+        return TelemetryHistory(
+            ups_samples={uid: tuple(pts) for uid, pts in ups_history_buf.items()},
+            stale_event_epochs={uid: tuple(evs) for uid, evs in stale_epochs_buf.items()},
+        )
+
+    def _record_history(t_s: float, snap: TelemetrySnapshot) -> None:
+        sim_epoch = start_epoch + t_s
+        active = [sj.job for sj in sim_jobs.values()]
+        fresh_cfg = topology.defaults.freshness
+        for uid, ust in snap.ups.items():
+            if ust.has_datastale or ust.error is not None:
+                stale_epochs_buf[uid].append(sim_epoch)
+            win_s = max(
+                fresh_cfg.stale_event_window_s,
+                fresh_cfg.frozen_gauge_window_s,
+                topology.ups_units[uid].collector.frozen_gauge_window_s or 0.0,
+            )
+            cutoff = sim_epoch - win_s
+            stale_epochs_buf[uid] = [ts for ts in stale_epochs_buf[uid] if ts >= cutoff]
+            # Track paired UPS reading vs live node telemetry downstream draw (for frozen-gauge).
+            if ust.realpower_w is not None:
+                ds_w = 0.0
+                has_ds = False
+                for node in topology.nodes.values():
+                    if any(
+                        f.ups_id == uid
+                        or (f.pdu_id is not None and topology.pdus[f.pdu_id].parent_ups_id == uid)
+                        for f in node.circuit_feeds
+                    ):
+                        ns = snap.nodes.get(node.id)
+                        if ns is not None and not ns.stale_flag and ns.error is None:
+                            has_ds = True
+                            ds_w += estimate_node_wall_power(node, ns).wall_conservative_w
+                if not has_ds:
+                    ds_w = _recompute_ups_power(topology, uid, active, ups_extra_w[uid])
+                ups_history_buf[uid].append(
+                    UPSHistoryPoint(epoch=sim_epoch, ups_w=ust.realpower_w, downstream_w=ds_w)
+                )
+                ups_history_buf[uid] = [pt for pt in ups_history_buf[uid] if pt.epoch >= cutoff]
+
     # Collect unique evaluation times: grid ticks + exact event timestamps.
     retry_cursor = 0
     t_now = 0.0
     max_iters = int(duration_s / step_s) + len(raw_events) + 1000
     iters = 0
 
-    while t_now <= duration_s + 1e-9 and iters < max_iters:
+    while t_now <= duration_s + 1e-9:
+        if iters >= max_iters:
+            raise GridValueError(
+                f"Simulation exceeded iteration budget ({max_iters}) before duration_s={duration_s}"
+            )
         iters += 1
         # Advance to earliest of (next scheduled event <= next tick, next tick).
         t_cur = queue[0][0] if queue and queue[0][0] <= t_now + 1e-9 else t_now
@@ -590,8 +647,13 @@ def simulate_scenario(topology: Topology, scenario: dict[str, Any]) -> Simulatio
                             + require_finite(ev["delta_w"], "power_spike.delta_w"),
                         )
             elif ev_type == "job_submit":
-                cand = CandidateJob.from_dict(ev["job"])
+                raw_cand = ev.get("job")
+                if not isinstance(raw_cand, dict):
+                    raise GridValueError("job_submit.job must be an object")
+                cand = CandidateJob.from_dict(raw_cand)
                 snap = _build_snapshot(t_cur)
+                _record_history(t_cur, snap)
+                hist = _build_history()
                 active_list = [sj.job for sj in sim_jobs.values()]
                 decision = evaluate_admission(
                     topology,
@@ -601,6 +663,7 @@ def simulate_scenario(topology: Topology, scenario: dict[str, Any]) -> Simulatio
                     now_epoch=start_epoch + t_cur,
                     active_starts_on_circuit=_active_starts_by_circuit(t_cur),
                     panel_limits_w=panel_limits_w,
+                    history=hist,
                 )
                 dec_entry = decision.to_dict()
                 dec_entry["t_s"] = round(t_cur, 3)
@@ -635,16 +698,25 @@ def simulate_scenario(topology: Topology, scenario: dict[str, Any]) -> Simulatio
                         protected_seen.add(rj.job_id)
                 elif decision.decision == AdmissionVerdict.DEFER:
                     defer_count += 1
-                    max_retries = int(ev.get("max_retries", 0))
+                    raw_retries = ev.get("max_retries", 0)
+                    if isinstance(raw_retries, bool) or not isinstance(raw_retries, int):
+                        raise GridValueError("job_submit.max_retries must be an integer")
+                    if raw_retries < 0 or raw_retries > 1000:
+                        raise GridValueError("job_submit.max_retries must be in [0, 1000]")
                     attempt = int(ev.get("_attempt", 0))
-                    if attempt < max_retries:
-                        retry_dt = float(ev.get("retry_interval_s", 10.0))
+                    if attempt < raw_retries:
+                        retry_dt = require_finite(
+                            ev.get("retry_interval_s", 10.0),
+                            "job_submit.retry_interval_s",
+                            min_value=0.1,
+                        )
                         next_t = t_cur + max(step_s, retry_dt)
                         if next_t <= duration_s:
                             retry_ev = dict(ev)
                             retry_ev["t_s"] = next_t
                             retry_ev["_attempt"] = attempt + 1
                             retry_cursor += 1
+                            max_iters += 1
                             queue.append((next_t, 1_000_000 + retry_cursor, retry_ev))
                             queue.sort(key=lambda item: (item[0], item[1]))
                 else:
@@ -654,10 +726,14 @@ def simulate_scenario(topology: Topology, scenario: dict[str, Any]) -> Simulatio
             else:
                 raise GridValueError(f"Unknown scenario event type: {ev_type!r}")
 
-        # 3. Assess telemetry, update FSM, and run shedding planner.
+        # 3. Assess telemetry, record history, update FSM, and run shedding planner.
         snap = _build_snapshot(t_cur)
+        _record_history(t_cur, snap)
+        hist = _build_history()
         active_list = [sj.job for sj in sim_jobs.values()]
-        shed_plan = plan_shedding(topology, snap, active_list, now_epoch=start_epoch + t_cur)
+        shed_plan = plan_shedding(
+            topology, snap, active_list, now_epoch=start_epoch + t_cur, history=hist
+        )
         if shed_plan.shed_required:
             had_action = True
             for action in shed_plan.victims:
@@ -676,7 +752,12 @@ def simulate_scenario(topology: Topology, scenario: dict[str, Any]) -> Simulatio
         circuit_snap: dict[str, dict[str, Any]] = {}
         for cid in sorted(topology.circuits):
             assessment = assess_circuit(
-                topology, cid, snap, active_list, now_epoch=start_epoch + t_cur
+                topology,
+                cid,
+                snap,
+                active_list,
+                now_epoch=start_epoch + t_cur,
+                history=hist,
             )
             has_ob = any(u.on_battery for u in assessment.ups_statuses)
             has_lb = any(u.low_battery for u in assessment.ups_statuses)
@@ -696,17 +777,38 @@ def simulate_scenario(topology: Topology, scenario: dict[str, Any]) -> Simulatio
             )
             if fsm_state != before_fsm:
                 had_action = True
-            max_circuit_util[cid] = max(max_circuit_util[cid], assessment.utilization_eff_pct)
-            max_circuit_trip[cid] = max(max_circuit_trip[cid], assessment.utilization_trip_pct)
-            if assessment.occupied_w >= assessment.limits.trip_limit_w - 1e-6:
-                breaker_trips += 1
-            for ust in assessment.ups_statuses:
-                if ust.meter_w is not None:
-                    nom = topology.ups_units[ust.ups_id].rated_active_ceiling_w
-                    u_pct = (ust.meter_w / nom * 100.0) if nom > 0 else 0.0
-                    max_ups_util[ust.ups_id] = max(max_ups_util[ust.ups_id], u_pct)
-                    if ust.meter_w > nom + 1e-6:
+            # Independent physical plant ground-truth check (non-circular oracle).
+            plant_circuit_w = (
+                circuit_bg_w.get(cid, 0.0) + topology.circuits[cid].unmeasured_allowance_w
+            )
+            for uid in topology.circuit_ups_ids(cid):
+                ups_spec = topology.ups_units[uid]
+                if ups_spec.parent_ups_id is None:
+                    plant_out_w = _recompute_ups_power(topology, uid, active_list, ups_extra_w[uid])
+                    plant_circuit_w += ups_input_power_w(ups_spec, plant_out_w)
+                    nom = ups_spec.rated_active_ceiling_w
+                    u_pct = (plant_out_w / nom * 100.0) if nom > 0 else 0.0
+                    max_ups_util[uid] = max(max_ups_util[uid], u_pct)
+                    if plant_out_w > nom + 1e-6:
                         ups_overloads += 1
+            plant_eff_pct = (
+                plant_circuit_w / assessment.limits.effective_limit_w * 100.0
+                if assessment.limits.effective_limit_w > 0
+                else 100.0
+            )
+            plant_trip_pct = (
+                plant_circuit_w / assessment.limits.trip_limit_w * 100.0
+                if assessment.limits.trip_limit_w > 0
+                else 100.0
+            )
+            max_circuit_util[cid] = max(
+                max_circuit_util[cid], assessment.utilization_eff_pct, plant_eff_pct
+            )
+            max_circuit_trip[cid] = max(
+                max_circuit_trip[cid], assessment.utilization_trip_pct, plant_trip_pct
+            )
+            if plant_circuit_w >= assessment.limits.trip_limit_w - 1e-6:
+                breaker_trips += 1
             circuit_snap[cid] = {
                 "state": fsm_state.value,
                 "observed_state": assessment.state.value,

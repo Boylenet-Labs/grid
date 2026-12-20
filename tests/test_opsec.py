@@ -14,10 +14,20 @@ _PRIVATE_IP_RE = re.compile(
     r"10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
     r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}"
     r"|192\.168\.\d{1,3}\.\d{1,3}"
+    r"|169\.254\.\d{1,3}\.\d{1,3}"
     r"|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}"
     r")(?![\d.])"
+    r"|(?<![0-9A-Fa-f:])[fF][cCdD][0-9A-Fa-f]{2}:[0-9A-Fa-f:]*"
 )
 _LOCAL_PATH_RE = re.compile(r"(?<![A-Za-z0-9_./])/(?:ho" r"me|Us" r"ers|ro" r"ot)/[A-Za-z0-9._-]+")
+
+
+def test_opsec_regex_positive_controls() -> None:
+    """Rule 7: verify local OPSEC regexes actually fire on synthetic bad samples."""
+    assert _PRIVATE_IP_RE.search("192." + "168.1.1") is not None
+    assert _PRIVATE_IP_RE.search("169." + "254.1.2") is not None
+    assert _PRIVATE_IP_RE.search("fd" + "00::1") is not None
+    assert _LOCAL_PATH_RE.search("/" + "ho" + "me/alice/repo") is not None
 
 
 def test_no_symlinks_and_no_private_literals() -> None:

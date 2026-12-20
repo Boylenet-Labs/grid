@@ -17,12 +17,15 @@ from grid.model import (
     NodeSpec,
     Provenance,
     RunningJob,
+    TelemetryHistory,
     TelemetrySnapshot,
     Topology,
     UPSSpec,
     UPSTelemetry,
     WorkloadClassSpec,
+    detect_frozen_gauge,
     estimate_node_wall_power,
+    ups_input_power_w,
 )
 
 FLOAT_EPS = 1e-6
@@ -45,6 +48,7 @@ class UPSHealthStatus:
     battery_charge_pct: float | None
     battery_runtime_s: float | None
     stale_reasons: tuple[str, ...]
+    critical_flag: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -85,6 +89,7 @@ class CircuitAssessment:
     unmeasured_allowance_w: float
     missing_reserve_w: float
     background_w: float
+    failover_reserve_w: float
     baseline_plus_jobs_w: float
     occupied_w: float
     utilization_eff_pct: float
@@ -111,6 +116,7 @@ class CircuitAssessment:
             "unmeasured_allowance_w": round(self.unmeasured_allowance_w, 3),
             "missing_reserve_w": round(self.missing_reserve_w, 3),
             "background_w": round(self.background_w, 3),
+            "failover_reserve_w": round(self.failover_reserve_w, 3),
             "baseline_plus_jobs_w": round(self.baseline_plus_jobs_w, 3),
             "occupied_w": round(self.occupied_w, 3),
             "utilization_eff_pct": round(self.utilization_eff_pct, 2),
@@ -335,8 +341,11 @@ def evaluate_ups_health(
     *,
     snapshot_epoch: float | None,
     ref_now: float | None,
+    history: TelemetryHistory | None = None,
+    curr_downstream_w: float | None = None,
 ) -> UPSHealthStatus:
     """Evaluate freshness, DATASTALE storm, frozen gauge, battery, and load watts for a UPS."""
+    del snapshot_epoch  # Per-sample timestamp is required; never inherit snapshot epoch.
     if sample is None:
         return UPSHealthStatus(
             ups_id=spec.id,
@@ -355,9 +364,8 @@ def evaluate_ups_health(
         )
 
     reasons: list[str] = []
-    ts = sample.timestamp_epoch if sample.timestamp_epoch is not None else snapshot_epoch
     ts_ok, ts_reasons = _check_timestamp_freshness(
-        ts,
+        sample.timestamp_epoch,
         ref_now,
         max_stale_s=topology.max_stale_s_for_ups(spec.id),
         max_future_skew_s=topology.defaults.freshness.max_future_skew_s,
@@ -370,17 +378,54 @@ def evaluate_ups_health(
     if sample.error is not None:
         reasons.append(f"ups[{spec.id}]:error:{sample.error}")
 
+    freshness_cfg = topology.defaults.freshness
     storm_threshold = topology.stale_storm_threshold_for_ups(spec.id)
-    stale_storm = sample.recent_stale_events >= storm_threshold
+    windowed_stale_count = 0
+    if history is not None and ref_now is not None:
+        win_start = ref_now - freshness_cfg.stale_event_window_s
+        windowed_stale_count = sum(
+            1
+            for ev_ts in history.stale_event_epochs.get(spec.id, ())
+            if win_start <= ev_ts <= ref_now
+        )
+    effective_stale_events = max(sample.recent_stale_events, windowed_stale_count)
+    stale_storm = effective_stale_events >= storm_threshold
     if stale_storm:
         reasons.append(f"ups[{spec.id}]:stale_storm")
-
-    if sample.frozen_flag:
-        reasons.append(f"ups[{spec.id}]:frozen_gauge")
 
     meter_w, prov = sample.effective_meter_w(spec)
     if meter_w is None:
         reasons.append(f"ups[{spec.id}]:missing_power_reading")
+
+    frozen = sample.frozen_flag
+    if not frozen and history is not None and ref_now is not None and meter_w is not None:
+        frozen_win_s = (
+            spec.collector.frozen_gauge_window_s
+            if spec.collector.frozen_gauge_window_s is not None
+            else freshness_cfg.frozen_gauge_window_s
+        )
+        frozen_delta_w = (
+            spec.collector.frozen_gauge_delta_w
+            if spec.collector.frozen_gauge_delta_w is not None
+            else freshness_cfg.frozen_gauge_delta_w
+        )
+        f_start = ref_now - frozen_win_s
+        pts = [pt for pt in history.ups_samples.get(spec.id, ()) if f_start <= pt.epoch <= ref_now]
+        if pts and curr_downstream_w is not None:
+            if any(
+                detect_frozen_gauge(
+                    pt.ups_w, meter_w, pt.downstream_w, curr_downstream_w, frozen_delta_w
+                )
+                for pt in pts
+            ):
+                frozen = True
+        elif len(pts) >= 2 and all(abs(pt.ups_w - meter_w) <= 1e-6 for pt in pts):
+            ds_vals = [pt.downstream_w for pt in pts]
+            if max(ds_vals) - min(ds_vals) >= frozen_delta_w:
+                frozen = True
+
+    if frozen:
+        reasons.append(f"ups[{spec.id}]:frozen_gauge")
 
     low_battery = sample.is_low_battery
     if (
@@ -394,13 +439,19 @@ def evaluate_ups_health(
     ):
         low_battery = True
 
-    fresh = ts_ok and not sample.has_datastale and sample.error is None and not stale_storm
+    fresh = (
+        ts_ok
+        and not sample.has_datastale
+        and sample.error is None
+        and not stale_storm
+        and meter_w is not None
+    )
     return UPSHealthStatus(
         ups_id=spec.id,
         circuit_id=spec.circuit_id,
         fresh=fresh,
         stale_storm=stale_storm,
-        frozen=sample.frozen_flag,
+        frozen=frozen,
         on_battery=sample.is_on_battery,
         low_battery=low_battery,
         meter_w=meter_w,
@@ -409,6 +460,7 @@ def evaluate_ups_health(
         battery_charge_pct=sample.battery_charge_pct,
         battery_runtime_s=sample.battery_runtime_s,
         stale_reasons=tuple(reasons),
+        critical_flag=sample.is_critical_flag,
     )
 
 
@@ -511,6 +563,49 @@ def _candidate_marginal_power(
     return marginal_steady, marginal_steady + inrush_extra
 
 
+def _ups_downstream_totals(
+    topology: Topology,
+    ups_id: str,
+    snapshot: TelemetrySnapshot,
+    running_jobs: Sequence[RunningJob],
+    *,
+    ref_now: float | None,
+) -> tuple[float, float, float, bool]:
+    """Return (fresh_sum_w, fresh_or_jobs_sum_w, conservative_fallback_sum_w, has_fresh_node)."""
+    freshness = topology.defaults.freshness
+    fresh_sum_w = 0.0
+    fresh_or_jobs_w = 0.0
+    conservative_w = 0.0
+    has_fresh = False
+
+    for node in topology.nodes.values():
+        if not _node_feed_on_ups(node, ups_id, topology):
+            continue
+        sample = snapshot.nodes.get(node.id)
+        node_fresh = False
+        if sample is not None and not sample.stale_flag and sample.error is None:
+            ts_ok, _ = _check_timestamp_freshness(
+                sample.timestamp_epoch,
+                ref_now,
+                max_stale_s=freshness.max_stale_s,
+                max_future_skew_s=freshness.max_future_skew_s,
+            )
+            node_fresh = ts_ok and sample.has_any_power_reading
+        idle_plus_jobs = node.idle_baseline_w + compute_node_jobs_power(
+            topology, node.id, running_jobs
+        )
+        if node_fresh and sample is not None:
+            has_fresh = True
+            est_w = estimate_node_wall_power(node, sample).wall_conservative_w
+            fresh_sum_w += est_w
+            fresh_or_jobs_w += max(est_w, idle_plus_jobs)
+            conservative_w += max(est_w, idle_plus_jobs)
+        else:
+            fresh_or_jobs_w += idle_plus_jobs
+            conservative_w += max(node.tdp_fallback_w, idle_plus_jobs)
+    return fresh_sum_w, fresh_or_jobs_w, conservative_w, has_fresh
+
+
 def assess_circuit(
     topology: Topology,
     circuit_id: str,
@@ -518,23 +613,28 @@ def assess_circuit(
     running_jobs: Sequence[RunningJob] = (),
     *,
     now_epoch: float | None = None,
+    history: TelemetryHistory | None = None,
 ) -> CircuitAssessment:
     """Compute non-double-counted DAG aggregation, coverage, limits, and state for a circuit."""
     circuit = topology.circuits[circuit_id]
     ref_now = now_epoch if now_epoch is not None else snapshot.generated_epoch
     freshness = topology.defaults.freshness
 
-    # Pre-evaluate UPS health across the whole topology only for peer-feed failover checks
-    # on nodes attached to this circuit.
+    # Pre-evaluate UPS health across this circuit, passing live downstream sum for frozen checks.
     ups_ids = topology.circuit_ups_ids(circuit_id)
     ups_status_map: dict[str, UPSHealthStatus] = {}
     for uid in ups_ids:
+        fresh_ds_w, _, _, has_fresh_ds = _ups_downstream_totals(
+            topology, uid, snapshot, running_jobs, ref_now=ref_now
+        )
         ups_status_map[uid] = evaluate_ups_health(
             topology,
             topology.ups_units[uid],
             snapshot.ups.get(uid),
             snapshot_epoch=snapshot.generated_epoch,
             ref_now=ref_now,
+            history=history,
+            curr_downstream_w=fresh_ds_w if has_fresh_ds else None,
         )
 
     def _peer_feed_faulted(node: NodeSpec) -> bool:
@@ -543,15 +643,38 @@ def assess_circuit(
         for feed in node.circuit_feeds:
             if feed.circuit_id == circuit_id:
                 continue
-            if feed.ups_id is not None:
+            peer_ups = feed.ups_id
+            if peer_ups is None and feed.pdu_id is not None:
+                peer_ups = topology.pdus[feed.pdu_id].parent_ups_id
+            if peer_ups is not None:
                 peer_st = evaluate_ups_health(
                     topology,
-                    topology.ups_units[feed.ups_id],
-                    snapshot.ups.get(feed.ups_id),
+                    topology.ups_units[peer_ups],
+                    snapshot.ups.get(peer_ups),
                     snapshot_epoch=snapshot.generated_epoch,
                     ref_now=ref_now,
+                    history=history,
                 )
-                if not peer_st.fresh or peer_st.on_battery or peer_st.low_battery:
+                if (
+                    not peer_st.fresh
+                    or peer_st.on_battery
+                    or peer_st.low_battery
+                    or peer_st.critical_flag
+                ):
+                    return True
+            elif not topology.circuits[feed.circuit_id].enabled:
+                return True
+            else:
+                peer_sample = snapshot.nodes.get(node.id)
+                if peer_sample is None or peer_sample.stale_flag or peer_sample.error is not None:
+                    return True
+                ts_ok, _ = _check_timestamp_freshness(
+                    peer_sample.timestamp_epoch,
+                    ref_now,
+                    max_stale_s=freshness.max_stale_s,
+                    max_future_skew_s=freshness.max_future_skew_s,
+                )
+                if not ts_ok:
                     return True
         return False
 
@@ -563,17 +686,13 @@ def assess_circuit(
     for ust in ups_status_map.values():
         stale_reasons.extend(ust.stale_reasons)
 
+    has_node_error = False
     for node in circuit_nodes:
         sample = snapshot.nodes.get(node.id)
         ts_ok = False
         if sample is not None:
-            ts = (
-                sample.timestamp_epoch
-                if sample.timestamp_epoch is not None
-                else snapshot.generated_epoch
-            )
             ts_ok, ts_reasons = _check_timestamp_freshness(
-                ts,
+                sample.timestamp_epoch,
                 ref_now,
                 max_stale_s=freshness.max_stale_s,
                 max_future_skew_s=freshness.max_future_skew_s,
@@ -582,7 +701,12 @@ def assess_circuit(
                 stale_reasons.extend(f"node[{node.id}]:{r}" for r in ts_reasons)
             if sample.stale_flag:
                 ts_ok = False
+                has_node_error = True
                 stale_reasons.append(f"node[{node.id}]:stale_flag")
+            if sample.error is not None:
+                ts_ok = False
+                has_node_error = True
+                stale_reasons.append(f"node[{node.id}]:error:{sample.error}")
         effective_sample = sample if ts_ok else None
         est = estimate_node_wall_power(node, effective_sample)
         node_est_map[node.id] = est
@@ -591,20 +715,24 @@ def assess_circuit(
         )
 
     # Determine conservative live line voltage from fresh online UPS units on this circuit.
-    plausible_voltages: list[float] = []
+    # Implausible voltages are NEVER silently dropped to nominal (monotonic fail-closed).
+    observed_voltages: list[float] = []
+    has_implausible_voltage = False
     vb = circuit.voltage_bounds_v
     for ust in ups_status_map.values():
         if ust.fresh and not ust.on_battery and ust.input_voltage_v is not None:
             v = ust.input_voltage_v
-            if vb.min_plausible_v <= v <= vb.max_plausible_v:
-                plausible_voltages.append(v)
-    live_voltage_v = min(plausible_voltages) if plausible_voltages else None
+            if v < vb.min_plausible_v or v > vb.max_plausible_v:
+                has_implausible_voltage = True
+                stale_reasons.append(f"ups[{ust.ups_id}]:implausible_voltage:{v}")
+            observed_voltages.append(v)
+    live_voltage_v = min(observed_voltages) if observed_voltages else None
     limits = topology.limits_for_circuit(circuit_id, live_voltage_v=live_voltage_v)
 
-    # Non-double-counted DAG roll-up:
-    # - Subtree(UPS) = max(direct_meter_w, sum(children)/eta) when direct meter exists.
+    # Non-double-counted DAG roll-up (output-to-input unit consistent):
+    # - Subtree(UPS) = ups_input_power_w(spec, max(direct_meter_w, sum(children))) when metered.
     # - Subtree(PDU) = max(direct_pdu_w, sum(children)) when direct meter exists.
-    # - Direct node leaf = wall_conservative_w * share (100% if peer feed faulted).
+    # - Direct node leaf = wall_conservative_w * feed_share (100% if peer feed faulted).
     ups_metered_total = 0.0
     host_est_total = 0.0
     fresh_source_count = 0
@@ -616,24 +744,28 @@ def assess_circuit(
         peer_fault = _peer_feed_faulted(node)
         return _effective_job_share(node, circuit_id, failover_mode=peer_fault)
 
-    def _leaf_node_power(node: NodeSpec, *, covered_by_meter: bool) -> float:
+    def _leaf_node_power(
+        node: NodeSpec,
+        *,
+        covered_by_meter: bool,
+        feed_share: float,
+    ) -> float:
         nonlocal host_est_total, fresh_source_count, used_non_wall_fallback, uncertainty_margin_w
         est = node_est_map[node.id]
-        share = _node_share_measured(node)
+        eff_share = 1.0 if _peer_feed_faulted(node) else feed_share
         if node_fresh_map[node.id]:
             fresh_source_count += 1
             covered_nodes.add(node.id)
             if not covered_by_meter:
-                host_est_total += est.wall_conservative_w * share
+                host_est_total += est.wall_conservative_w * eff_share
                 if not est.is_wall_direct:
                     used_non_wall_fallback = True
                     uncertainty_margin_w += (
-                        max(0.0, est.wall_conservative_w - est.wall_estimated_w) * share
+                        max(0.0, est.wall_conservative_w - est.wall_estimated_w) * eff_share
                     )
-            return est.wall_conservative_w * share
+            return est.wall_conservative_w * eff_share
         if covered_by_meter:
             covered_nodes.add(node.id)
-            return 0.0
         return 0.0
 
     def _pdu_subtree(pdu_id: str, *, ancestor_metered: bool) -> float:
@@ -650,10 +782,13 @@ def assess_circuit(
             pdu_has_meter = ts_ok
         child_sum = 0.0
         for node in circuit_nodes:
-            if any(f.circuit_id == circuit_id and f.pdu_id == pdu_id for f in node.circuit_feeds):
-                child_sum += _leaf_node_power(
-                    node, covered_by_meter=ancestor_metered or pdu_has_meter
-                )
+            for feed in node.circuit_feeds:
+                if feed.circuit_id == circuit_id and feed.pdu_id == pdu_id:
+                    child_sum += _leaf_node_power(
+                        node,
+                        covered_by_meter=ancestor_metered or pdu_has_meter,
+                        feed_share=feed.feed_share,
+                    )
         if pdu_has_meter and direct_w is not None:
             fresh_source_count += 1
             return max(direct_w, child_sum)
@@ -675,26 +810,29 @@ def assess_circuit(
             if topology.pdus[pdu_id].parent_ups_id == ups_id:
                 child_sum += _pdu_subtree(pdu_id, ancestor_metered=covered_here)
         for node in circuit_nodes:
-            if any(
-                f.circuit_id == circuit_id and f.ups_id == ups_id and f.pdu_id is None
-                for f in node.circuit_feeds
-            ):
-                child_sum += _leaf_node_power(node, covered_by_meter=covered_here)
+            for feed in node.circuit_feeds:
+                if feed.circuit_id == circuit_id and feed.ups_id == ups_id and feed.pdu_id is None:
+                    child_sum += _leaf_node_power(
+                        node,
+                        covered_by_meter=covered_here,
+                        feed_share=feed.feed_share,
+                    )
 
-        downstream_scaled = child_sum / ups_spec.passthrough_efficiency
         if has_usable_meter and ust.meter_w is not None:
             fresh_source_count += 1
-            total = max(ust.meter_w, downstream_scaled)
+            output_w = max(ust.meter_w, child_sum)
+            input_w = ups_input_power_w(ups_spec, output_w)
             if not ancestor_metered:
                 ups_metered_total += ust.meter_w
-            return total
+            return input_w
         if frozen_with_meter and ust.meter_w is not None:
             # Frozen gauge fallback: never trust a constant upstream reading below downstream draw!
-            total = max(ust.meter_w, downstream_scaled)
+            output_w = max(ust.meter_w, child_sum)
+            input_w = ups_input_power_w(ups_spec, output_w)
             if not ancestor_metered:
-                ups_metered_total += total
-            return total
-        return downstream_scaled
+                ups_metered_total += input_w
+            return input_w
+        return ups_input_power_w(ups_spec, child_sum)
 
     root_sum_w = 0.0
     for uid in ups_ids:
@@ -704,11 +842,13 @@ def assess_circuit(
         if topology.pdus[pdu_id].parent_ups_id is None:
             root_sum_w += _pdu_subtree(pdu_id, ancestor_metered=False)
     for node in circuit_nodes:
-        if any(
-            f.circuit_id == circuit_id and f.ups_id is None and f.pdu_id is None
-            for f in node.circuit_feeds
-        ):
-            root_sum_w += _leaf_node_power(node, covered_by_meter=False)
+        for feed in node.circuit_feeds:
+            if feed.circuit_id == circuit_id and feed.ups_id is None and feed.pdu_id is None:
+                root_sum_w += _leaf_node_power(
+                    node,
+                    covered_by_meter=False,
+                    feed_share=feed.feed_share,
+                )
 
     unmeasured_members = sorted(node.id for node in circuit_nodes if node.id not in covered_nodes)
     missing_reserve_w = 0.0
@@ -728,20 +868,35 @@ def assess_circuit(
 
     if fresh_source_count == 0 and (ups_ids or circuit_nodes):
         coverage = CoverageLevel.NONE
-    elif unmeasured_members or any(not u.fresh or u.frozen for u in ups_status_map.values()):
+    elif (
+        unmeasured_members
+        or has_implausible_voltage
+        or has_node_error
+        or any(not u.fresh or u.frozen for u in ups_status_map.values())
+    ):
         coverage = CoverageLevel.PARTIAL
     else:
         coverage = CoverageLevel.FULL
 
-    # Baseline + active job reservations (100% single-fault share on redundant feeds).
+    # Single-fault 2N/N+1 failover reserve (covers measured/idle AND declared jobs!).
+    failover_reserve_w = 0.0
     baseline_plus_jobs_w = circuit.unmeasured_allowance_w + missing_reserve_w + background_w
     for node in circuit_nodes:
+        peer_fault = _peer_feed_faulted(node)
         job_share = _effective_job_share(node, circuit_id, failover_mode=True)
-        idle_share = _node_share_measured(node)
+        measured_share = _effective_job_share(node, circuit_id, failover_mode=peer_fault)
         jobs_w = compute_node_jobs_power(topology, node.id, running_jobs)
-        baseline_plus_jobs_w += node.idle_baseline_w * idle_share + jobs_w * job_share
+        baseline_plus_jobs_w += node.idle_baseline_w * job_share + jobs_w * job_share
+        if node.is_redundant_feed and not peer_fault:
+            peer_share = max(0.0, 1.0 - measured_share)
+            est = node_est_map[node.id]
+            node_floor_w = max(
+                est.wall_conservative_w if node_fresh_map[node.id] else 0.0,
+                node.idle_baseline_w + jobs_w,
+            )
+            failover_reserve_w += node_floor_w * peer_share
 
-    occupied_w = max(measured_total_w, baseline_plus_jobs_w)
+    occupied_w = max(measured_total_w + failover_reserve_w, baseline_plus_jobs_w)
     util_eff_pct = (
         (occupied_w / limits.effective_limit_w * 100.0) if limits.effective_limit_w > 0 else 100.0
     )
@@ -764,6 +919,8 @@ def assess_circuit(
         )
     if any(u.low_battery for u in ups_status_map.values()):
         _escalate(GridState.CRITICAL, "ups_low_battery")
+    if any(u.critical_flag for u in ups_status_map.values()):
+        _escalate(GridState.CRITICAL, "ups_critical_status_flag")
     if occupied_w >= limits.trip_limit_w - FLOAT_EPS:
         _escalate(GridState.CRITICAL, "breaker_trip_limit_exceeded")
     elif occupied_w >= limits.fast_trip_w - FLOAT_EPS:
@@ -796,6 +953,8 @@ def assess_circuit(
             _escalate(GridState.SHED, "partial_coverage_fail_closed_shed")
     if limits.brownout_active:
         _escalate(GridState.WARN, "brownout_voltage_sag")
+    if limits.voltage_implausible:
+        _escalate(GridState.WARN, "implausible_line_voltage")
     if occupied_w >= limits.warn_w - FLOAT_EPS:
         _escalate(GridState.WARN, "warn_threshold_exceeded")
     if frozen_collectors:
@@ -813,6 +972,7 @@ def assess_circuit(
         unmeasured_allowance_w=circuit.unmeasured_allowance_w,
         missing_reserve_w=missing_reserve_w,
         background_w=background_w,
+        failover_reserve_w=failover_reserve_w,
         baseline_plus_jobs_w=baseline_plus_jobs_w,
         occupied_w=occupied_w,
         utilization_eff_pct=util_eff_pct,
@@ -832,21 +992,19 @@ def _ups_occupied_power(
     topology: Topology,
     ups_id: str,
     ups_status: UPSHealthStatus,
+    snapshot: TelemetrySnapshot,
     running_jobs: Sequence[RunningJob],
+    *,
+    ref_now: float | None,
 ) -> float:
-    measured = (
-        ups_status.meter_w
-        if (ups_status.fresh and not ups_status.frozen and ups_status.meter_w is not None)
-        else 0.0
+    _, fresh_or_jobs_w, conservative_w, _ = _ups_downstream_totals(
+        topology, ups_id, snapshot, running_jobs, ref_now=ref_now
     )
-    downstream = 0.0
-    for node in topology.nodes.values():
-        if _node_feed_on_ups(node, ups_id, topology):
-            # Reserve 100% of each attached node for single-fault UPS safety.
-            downstream += node.idle_baseline_w + compute_node_jobs_power(
-                topology, node.id, running_jobs
-            )
-    return max(measured, downstream)
+    if ups_status.fresh and not ups_status.frozen and ups_status.meter_w is not None:
+        return max(ups_status.meter_w, fresh_or_jobs_w)
+    # Absent/stale/frozen UPS meter: NEVER fall back to 0 W! Roll up fresh node
+    # estimates (with conservative multipliers) and TDP fallbacks for missing nodes.
+    return max(ups_status.meter_w or 0.0, conservative_w)
 
 
 def evaluate_admission(
@@ -858,6 +1016,7 @@ def evaluate_admission(
     now_epoch: float | None = None,
     active_starts_on_circuit: Mapping[str, int] | None = None,
     panel_limits_w: Mapping[str, float] | None = None,
+    history: TelemetryHistory | None = None,
 ) -> AdmissionDecision:
     """Evaluate whether candidate_job can safely be admitted without tripping limits."""
     ref_now = now_epoch if now_epoch is not None else live_telemetry.generated_epoch
@@ -990,7 +1149,14 @@ def evaluate_admission(
         )
 
     assessments: dict[str, CircuitAssessment] = {
-        cid: assess_circuit(topology, cid, live_telemetry, running_jobs, now_epoch=ref_now)
+        cid: assess_circuit(
+            topology,
+            cid,
+            live_telemetry,
+            running_jobs,
+            now_epoch=ref_now,
+            history=history,
+        )
         for cid in circuits_checked
     }
 
@@ -1066,12 +1232,17 @@ def evaluate_admission(
 
     for uid in ups_checked:
         ups_spec = topology.ups_units[uid]
+        fresh_ds_w, _, _, has_fresh_ds = _ups_downstream_totals(
+            topology, uid, live_telemetry, running_jobs, ref_now=ref_now
+        )
         ust = evaluate_ups_health(
             topology,
             ups_spec,
             live_telemetry.ups.get(uid),
             snapshot_epoch=live_telemetry.generated_epoch,
             ref_now=ref_now,
+            history=history,
+            curr_downstream_w=fresh_ds_w if has_fresh_ds else None,
         )
         if ust.low_battery and tier_id > 0:
             _record_issue(
@@ -1118,23 +1289,35 @@ def evaluate_admission(
             )
 
         ups_ceiling_w = ups_spec.rated_active_ceiling_w
-        ups_occ_w = _ups_occupied_power(topology, uid, ust, running_jobs)
+        ups_occ_w = _ups_occupied_power(
+            topology, uid, ust, live_telemetry, running_jobs, ref_now=ref_now
+        )
         ups_proj_w = ups_occ_w + reserved_w
         ups_avail_w = ups_ceiling_w - ups_occ_w
         if ups_proj_w > ups_ceiling_w + FLOAT_EPS:
             deficit = ups_proj_w - ups_ceiling_w
+            has_live_evidence = ust.fresh or ust.frozen or has_fresh_ds
+            ups_verdict = AdmissionVerdict.DENY if has_live_evidence else AdmissionVerdict.DEFER
+            ups_reason = (
+                f"exceeds_ups_hard_rating:{uid}"
+                if has_live_evidence
+                else f"telemetry_stale_ups_fallback_exceeds_rating:{uid}"
+            )
+            ups_retry_s = None if has_live_evidence else topology.defaults.freshness.max_stale_s
             _record_issue(
-                AdmissionVerdict.DENY,
+                ups_verdict,
                 b_id=uid,
-                b_kind="ups",
+                b_kind="ups" if has_live_evidence else "telemetry",
                 b_state=assessments[ups_spec.circuit_id].state.value,
                 avail_w=ups_avail_w,
                 deficit_w=deficit,
-                reason=f"exceeds_ups_hard_rating:{uid}",
-                retry_s=None,
+                reason=ups_reason,
+                retry_s=ups_retry_s,
                 rec=(
                     f"Exceeds UPS {uid} rated ceiling ({ups_ceiling_w:.1f} W) by {deficit:.1f} W "
                     f"(free >= {deficit:.1f} W or move workload off {uid})."
+                    if has_live_evidence
+                    else f"Restore fresh telemetry on UPS {uid} before retrying admission."
                 ),
             )
 
@@ -1143,10 +1326,15 @@ def evaluate_admission(
         c_spec = topology.circuits[cid]
         assessment = assessments[cid]
         limits = assessment.limits
+        higher_priority_reserve_pct = sum(
+            spec.reserve_pct_of_continuous
+            for tid, spec in topology.priority_tiers.items()
+            if tid < tier_id
+        )
         tier_reserve_w = (
             0.0
             if tier_id == 0
-            else limits.effective_limit_w * (tier.reserve_pct_of_continuous / 100.0)
+            else limits.effective_limit_w * (min(99.0, higher_priority_reserve_pct) / 100.0)
         )
         effective_ceiling_w = max(0.0, limits.effective_limit_w - tier_reserve_w)
         avail_w = effective_ceiling_w - assessment.occupied_w
@@ -1437,6 +1625,7 @@ def plan_shedding(
     *,
     now_epoch: float | None = None,
     circuit_ids: Sequence[str] | None = None,
+    history: TelemetryHistory | None = None,
 ) -> ShedPlan:
     """Compute a deterministic minimum-disruption priority-ordered shedding plan."""
     ref_now = now_epoch if now_epoch is not None else live_telemetry.generated_epoch
@@ -1453,11 +1642,40 @@ def plan_shedding(
 
     for cid in selected_circuits:
         c_spec = topology.circuits[cid]
-        assessment = assess_circuit(topology, cid, live_telemetry, active_jobs, now_epoch=ref_now)
+        assessment = assess_circuit(
+            topology, cid, live_telemetry, active_jobs, now_epoch=ref_now, history=history
+        )
         state = assessment.state
         margin = topology.recovery_margin_pct(cid)
         th = c_spec.thresholds_pct
         eff_w = assessment.limits.effective_limit_w
+
+        def _peer_faulted_shed(node: NodeSpec, target_cid: str = cid) -> bool:
+            if not node.is_redundant_feed:
+                return False
+            for feed in node.circuit_feeds:
+                if feed.circuit_id == target_cid:
+                    continue
+                peer_ups = feed.ups_id
+                if peer_ups is None and feed.pdu_id is not None:
+                    peer_ups = topology.pdus[feed.pdu_id].parent_ups_id
+                if peer_ups is not None:
+                    peer_st = evaluate_ups_health(
+                        topology,
+                        topology.ups_units[peer_ups],
+                        live_telemetry.ups.get(peer_ups),
+                        snapshot_epoch=live_telemetry.generated_epoch,
+                        ref_now=ref_now,
+                        history=history,
+                    )
+                    if (
+                        not peer_st.fresh
+                        or peer_st.on_battery
+                        or peer_st.low_battery
+                        or peer_st.critical_flag
+                    ):
+                        return True
+            return False
 
         # Identify UPS states on this circuit.
         ob_ups_ids = {u.ups_id for u in assessment.ups_statuses if u.on_battery}
@@ -1469,7 +1687,9 @@ def plan_shedding(
             # Check whether any individual UPS exceeds 90% rated active watts.
             for ust in assessment.ups_statuses:
                 spec = topology.ups_units[ust.ups_id]
-                occ = _ups_occupied_power(topology, ust.ups_id, ust, active_jobs)
+                occ = _ups_occupied_power(
+                    topology, ust.ups_id, ust, live_telemetry, active_jobs, ref_now=ref_now
+                )
                 if occ > spec.rated_active_ceiling_w * 0.90 + FLOAT_EPS:
                     overloaded_ups[ust.ups_id] = spec.rated_active_ceiling_w * max(
                         0.50, (85.0 - margin) / 100.0
@@ -1504,7 +1724,9 @@ def plan_shedding(
         for ust in assessment.ups_statuses:
             if ust.ups_id not in overloaded_ups:
                 spec = topology.ups_units[ust.ups_id]
-                occ = _ups_occupied_power(topology, ust.ups_id, ust, active_jobs)
+                occ = _ups_occupied_power(
+                    topology, ust.ups_id, ust, live_telemetry, active_jobs, ref_now=ref_now
+                )
                 if occ > spec.rated_active_ceiling_w * 0.90 + FLOAT_EPS:
                     overloaded_ups[ust.ups_id] = spec.rated_active_ceiling_w * max(
                         0.50, (85.0 - margin) / 100.0
@@ -1530,6 +1752,8 @@ def plan_shedding(
             ]
         ] = []
 
+        measured_dominant = assessment.measured_total_w >= assessment.baseline_plus_jobs_w
+
         for job in circuit_jobs:
             if job.workload_class not in topology.workload_classes:
                 continue
@@ -1543,10 +1767,12 @@ def plan_shedding(
             tier = topology.effective_priority_tier(tier_id)
             node = topology.nodes[job.node_id]
             job_ups_id = _job_ups_on_circuit(node, cid, topology)
+            node_ups_set = set(topology.node_ups_chain(node.id))
             ups_is_ob = bool(
                 (job_ups_id is not None and (job_ups_id in ob_ups_ids or job_ups_id in lb_ups_ids))
-                or (ob_ups_ids & set(topology.node_ups_chain(node.id)))
+                or (ob_ups_ids & node_ups_set)
             )
+            on_overloaded_ups = bool(set(overloaded_ups) & node_ups_set)
             mandatory_ob = ups_is_ob and (not wc.allow_on_battery or wc.requires_ups_online)
 
             if state == GridState.FAIL_CLOSED_UNKNOWN:
@@ -1558,7 +1784,7 @@ def plan_shedding(
                     state in tier.shed_in_states
                     or mandatory_ob
                     or (bool(lb_ups_ids) and tier_id > 0)
-                    or (bool(overloaded_ups) and tier_id >= 2)
+                    or (on_overloaded_ups and tier_id >= 2)
                 )
 
             if not state_eligible:
@@ -1569,13 +1795,15 @@ def plan_shedding(
                 if job.checkpoint_supported is not None
                 else wc.checkpoint_supported
             )
-            # Estimate marginal watts freed if this job alone stops right now.
             before_node = compute_node_jobs_power(topology, node.id, active_jobs)
             after_node = compute_node_jobs_power(
                 topology, node.id, [j for j in active_jobs if j.job_id != job.job_id]
             )
-            share = _effective_job_share(node, cid, failover_mode=True)
-            solo_freed_w = max(0.0, (before_node - after_node) * share)
+            peer_fault = _peer_faulted_shed(node)
+            credit_share = _effective_job_share(
+                node, cid, failover_mode=peer_fault or not measured_dominant
+            )
+            solo_freed_w = max(0.0, (before_node - after_node) * credit_share)
 
             sort_key = (
                 -tier.drain_order,
@@ -1589,8 +1817,13 @@ def plan_shedding(
 
         eligible.sort(key=lambda item: item[0])
 
-        starting_w = assessment.occupied_w
-        current_w = starting_w
+        # Track measured and reserved ledgers separately so dual-corded victims never
+        # receive double-credit against steady-state measured circuit load.
+        measured_ledger_w = assessment.measured_total_w
+        reserved_ledger_w = assessment.baseline_plus_jobs_w
+        starting_w = (
+            assessment.measured_total_w if measured_dominant else assessment.baseline_plus_jobs_w
+        )
         freed_total = 0.0
         victims: list[ShedAction] = []
         fast_kill = state == GridState.CRITICAL and (
@@ -1602,13 +1835,17 @@ def plan_shedding(
         for uid in overloaded_ups:
             ust_opt = next((u for u in assessment.ups_statuses if u.ups_id == uid), None)
             if ust_opt is not None:
-                ups_occ_map[uid] = _ups_occupied_power(topology, uid, ust_opt, active_jobs)
+                ups_occ_map[uid] = _ups_occupied_power(
+                    topology, uid, ust_opt, live_telemetry, active_jobs, ref_now=ref_now
+                )
 
         def _ups_needs_shed(uid_map: Mapping[str, float], target_map: Mapping[str, float]) -> bool:
             return any(uid_map.get(uid, 0.0) > tgt + FLOAT_EPS for uid, tgt in target_map.items())
 
         for _, job, wc, mandatory_ob, _ in eligible:
-            need_more_circuit_w = current_w > target_w + FLOAT_EPS
+            need_more_circuit_w = (
+                measured_ledger_w > target_w + FLOAT_EPS or reserved_ledger_w > target_w + FLOAT_EPS
+            )
             need_more_ups_w = _ups_needs_shed(ups_occ_map, overloaded_ups)
             if not need_more_circuit_w and not need_more_ups_w and not mandatory_ob:
                 continue
@@ -1626,15 +1863,22 @@ def plan_shedding(
             remaining = [j for j in active_jobs if j.job_id != job.job_id]
             after_node = compute_node_jobs_power(topology, node.id, remaining)
             node_freed_w = max(0.0, before_node - after_node)
-            circuit_freed_w = node_freed_w * _effective_job_share(node, cid, failover_mode=True)
+
+            peer_fault = _peer_faulted_shed(node)
+            measured_share = _effective_job_share(node, cid, failover_mode=peer_fault)
+            failover_share = _effective_job_share(node, cid, failover_mode=True)
+            measured_freed_w = node_freed_w * measured_share
+            reserved_freed_w = node_freed_w * failover_share
+            reported_freed_w = measured_freed_w if measured_dominant else reserved_freed_w
 
             active_jobs = remaining
             already_shed_ids.add(job.job_id)
-            current_w = max(0.0, current_w - circuit_freed_w)
-            freed_total += circuit_freed_w
+            measured_ledger_w = max(0.0, measured_ledger_w - measured_freed_w)
+            reserved_ledger_w = max(0.0, reserved_ledger_w - reserved_freed_w)
+            freed_total += reported_freed_w
             for uid in list(ups_occ_map):
                 if _node_feed_on_ups(node, uid, topology):
-                    ups_occ_map[uid] = max(0.0, ups_occ_map[uid] - node_freed_w)
+                    ups_occ_map[uid] = max(0.0, ups_occ_map[uid] - measured_freed_w)
 
             if fast_kill and tier.hard_kill_after_s is not None:
                 action_kind = "immediate_kill"
@@ -1671,13 +1915,14 @@ def plan_shedding(
                     checkpoint_supported=checkpoint,
                     action_kind=action_kind,
                     hard_kill_after_s=tier.hard_kill_after_s,
-                    estimated_freed_w=circuit_freed_w,
+                    estimated_freed_w=reported_freed_w,
                     reason=action_reason,
                 )
             )
             order_counter += 1
 
         all_actions.extend(victims)
+        current_w = max(measured_ledger_w, reserved_ledger_w)
         residual_w = max(0.0, current_w - target_w)
         circuit_plans.append(
             CircuitShedPlan(

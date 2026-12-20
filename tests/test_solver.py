@@ -15,8 +15,10 @@ from grid.model import (
     GridState,
     NodeTelemetry,
     RunningJob,
+    TelemetryHistory,
     TelemetrySnapshot,
     Topology,
+    UPSHistoryPoint,
     UPSTelemetry,
 )
 from grid.schema import load_policy, load_strict_json_file
@@ -51,6 +53,7 @@ def _make_boundary_topology(amps: float) -> Topology:
     }
     raw["ups_units"][0]["rated_va"] = 6000.0
     raw["ups_units"][0]["nominal_watts"] = 5000.0
+    raw["priority_tiers"][0]["reserve_pct_of_continuous"] = 0.0
     return Topology.from_policy_dict(raw)
 
 
@@ -72,7 +75,7 @@ def test_nec_80pct_exact_admission_boundary(amps: float, cont_w: float, trip_w: 
                 ups_id="ups_primary_1500va",
                 timestamp_epoch=NOW,
                 status_flags=("OL",),
-                realpower_w=base_w,
+                realpower_w=base_w * 0.96,  # 1000.0 W AC input after 0.96 UPS efficiency
                 input_voltage_v=120.0,
                 battery_charge_pct=100.0,
                 battery_runtime_s=1800.0,
@@ -436,9 +439,9 @@ def test_non_double_counting_dag_rollup() -> None:
         },
     )
     assessment = assess_circuit(topo, "circuit_a_15a", snap, ())
-    # 500 W UPS meter (NOT 500+400!) + 40 W allowance = 540 W.
+    # 500 W UPS output meter / 0.96 efficiency (NOT 500+400!) + 40 W allowance = 560.833 W.
     assert assessment.coverage == CoverageLevel.FULL
-    assert assessment.measured_total_w == pytest.approx(540.0)
+    assert assessment.measured_total_w == pytest.approx(500.0 / 0.96 + 40.0)
 
 
 def test_stale_future_skew_storm_and_frozen_gauge_fail_closed() -> None:
@@ -544,3 +547,390 @@ def test_stagger_token_bucket_and_unknown_refs() -> None:
     )
     assert dec_unk_node.decision == AdmissionVerdict.DENY
     assert dec_unk_wc.decision == AdmissionVerdict.DENY
+
+
+def test_b2_node_error_missing_ts_and_ups_without_meter_fail_closed() -> None:
+    """B2: node errors, missing per-sample ts, missing UPS meter, and OVER/FSD fail closed."""
+    topo = load_policy(EXAMPLE_POLICY)
+    snap_node_err = TelemetrySnapshot(
+        generated_epoch=NOW,
+        ups={
+            "ups_primary_1500va": UPSTelemetry(
+                ups_id="ups_primary_1500va",
+                timestamp_epoch=NOW,
+                status_flags=("OL",),
+                realpower_w=180.0,
+                input_voltage_v=120.0,
+            )
+        },
+        nodes={
+            "node_arl_1": NodeTelemetry(
+                node_id="node_arl_1",
+                timestamp_epoch=NOW,
+                wall_ups_w=100.0,
+                error="sensor_bus_failed",
+            )
+        },
+    )
+    a_err = assess_circuit(topo, "circuit_a_15a", snap_node_err, ())
+    assert a_err.coverage == CoverageLevel.PARTIAL
+    assert any("node[node_arl_1]:error:sensor_bus_failed" in r for r in a_err.stale_reasons)
+
+    # Missing per-sample timestamp must not inherit snapshot generated_epoch.
+    snap_no_ts = TelemetrySnapshot(
+        generated_epoch=NOW,
+        ups={
+            "ups_primary_1500va": UPSTelemetry(
+                ups_id="ups_primary_1500va",
+                timestamp_epoch=None,
+                status_flags=("OL",),
+                realpower_w=180.0,
+                input_voltage_v=120.0,
+            )
+        },
+    )
+    a_no_ts = assess_circuit(topo, "circuit_a_15a", snap_no_ts, ())
+    assert a_no_ts.state == GridState.FAIL_CLOSED_UNKNOWN
+    assert any("missing_timestamp" in r for r in a_no_ts.stale_reasons)
+
+    # OVER flag escalates to CRITICAL.
+    snap_over = TelemetrySnapshot(
+        generated_epoch=NOW,
+        ups={
+            "ups_primary_1500va": UPSTelemetry(
+                ups_id="ups_primary_1500va",
+                timestamp_epoch=NOW,
+                status_flags=("OL", "OVER"),
+                realpower_w=180.0,
+                input_voltage_v=120.0,
+            )
+        },
+    )
+    assert assess_circuit(topo, "circuit_a_15a", snap_over, ()).state == GridState.CRITICAL
+
+
+def test_b3_absent_ups_meter_rolls_up_live_nodes_and_denies_overload() -> None:
+    """B3: absent UPS meter must never fall back to 0 W and bypass the 900 W UPS ceiling."""
+    topo = load_policy(EXAMPLE_POLICY)
+    snap = TelemetrySnapshot(
+        generated_epoch=NOW,
+        ups={
+            "ups_secondary_1500va": UPSTelemetry(
+                ups_id="ups_secondary_1500va",
+                timestamp_epoch=NOW - 1.0,
+                status_flags=("OL",),
+                input_voltage_v=119.4,
+            )
+        },
+        nodes={
+            "node_gpu_a": NodeTelemetry(
+                node_id="node_gpu_a", timestamp_epoch=NOW - 1.0, ipmi_dcmi_w=370.0
+            ),
+            "node_build_1": NodeTelemetry(
+                node_id="node_build_1", timestamp_epoch=NOW - 1.0, rapl_pkg_w=180.0
+            ),
+        },
+    )
+    cand = CandidateJob(
+        job_id="compile_b3", node_id="node_build_1", workload_class="rust_compile_heavy"
+    )
+    dec = evaluate_admission(topo, snap, (), cand, now_epoch=NOW)
+    assert dec.decision == AdmissionVerdict.DENY
+    assert dec.bottleneck_id == "ups_secondary_1500va"
+    assert dec.bottleneck_kind == "ups"
+
+
+def _make_2n_topology() -> Topology:
+    raw = _raw_policy()
+    raw["ups_units"][0]["rated_va"] = 3000.0
+    raw["ups_units"][0]["nominal_watts"] = 2700.0
+    raw["ups_units"][1]["rated_va"] = 3000.0
+    raw["ups_units"][1]["nominal_watts"] = 2700.0
+    dual_node = copy.deepcopy(raw["nodes"][2])
+    dual_node["id"] = "node_dual_2n"
+    dual_node["psu"]["redundancy"] = "2n"
+    dual_node["idle_baseline_w"] = 100.0
+    dual_node["circuit_feeds"] = [
+        {"circuit_id": "circuit_a_15a", "ups_id": "ups_primary_1500va", "feed_share": 0.5},
+        {"circuit_id": "circuit_b_20a", "ups_id": "ups_secondary_1500va", "feed_share": 0.5},
+    ]
+    raw["nodes"].append(dual_node)
+    return Topology.from_policy_dict(raw)
+
+
+def test_b4_2n_healthy_peer_reserves_full_single_fault_measured_load() -> None:
+    """B4: 2N failover reserve covers measured/idle load even while peer feed is healthy."""
+    topo = _make_2n_topology()
+    snap = TelemetrySnapshot(
+        generated_epoch=NOW,
+        ups={
+            "ups_primary_1500va": UPSTelemetry(
+                ups_id="ups_primary_1500va",
+                timestamp_epoch=NOW,
+                status_flags=("OL",),
+                realpower_w=1000.0,
+                input_voltage_v=120.0,
+            ),
+            "ups_secondary_1500va": UPSTelemetry(
+                ups_id="ups_secondary_1500va",
+                timestamp_epoch=NOW,
+                status_flags=("OL",),
+                realpower_w=600.0,
+                input_voltage_v=120.0,
+            ),
+        },
+        nodes={
+            "node_dual_2n": NodeTelemetry(
+                node_id="node_dual_2n", timestamp_epoch=NOW, wall_ups_w=1000.0
+            )
+        },
+    )
+    assessment_a = assess_circuit(topo, "circuit_a_15a", snap, ())
+    assert assessment_a.failover_reserve_w == pytest.approx(500.0)
+    assert assessment_a.occupied_w >= 1540.0
+
+    cand = CandidateJob(
+        job_id="j_2n_350",
+        node_id="node_dual_2n",
+        workload_class="dual_gpu_bench",
+        delta_w_override=350.0,
+        peak_inrush_w_override=350.0,
+    )
+    dec = evaluate_admission(topo, snap, (), cand, now_epoch=NOW)
+    assert dec.decision != AdmissionVerdict.ALLOW
+
+
+def test_b5_dual_corded_shedding_does_not_double_credit() -> None:
+    """B5: measured-dominant shedding credits dual-corded victim at steady share (0.5x)."""
+    topo = _make_2n_topology()
+    snap = TelemetrySnapshot(
+        generated_epoch=NOW,
+        ups={
+            "ups_primary_1500va": UPSTelemetry(
+                ups_id="ups_primary_1500va",
+                timestamp_epoch=NOW,
+                status_flags=("OL",),
+                realpower_w=1500.0,
+                input_voltage_v=120.0,
+            ),
+            "ups_secondary_1500va": UPSTelemetry(
+                ups_id="ups_secondary_1500va",
+                timestamp_epoch=NOW,
+                status_flags=("OL",),
+                realpower_w=600.0,
+                input_voltage_v=120.0,
+            ),
+        },
+    )
+    running = [
+        RunningJob(
+            job_id="j1_2n",
+            node_id="node_dual_2n",
+            workload_class="rust_compile_heavy",
+            priority_tier=3,
+            delta_w_override=600.0,
+        ),
+        RunningJob(
+            job_id="j2_single",
+            node_id="node_arl_1",
+            workload_class="rust_compile_heavy",
+            priority_tier=3,
+            delta_w_override=260.0,
+        ),
+    ]
+    plan = plan_shedding(topo, snap, running, now_epoch=NOW, circuit_ids=("circuit_a_15a",))
+    by_id = {v.job_id: v.estimated_freed_w for v in plan.victims}
+    assert by_id["j1_2n"] == pytest.approx(300.0)
+    assert "j2_single" in by_id
+    assert plan.circuits[0].residual_deficit_w > 0.0
+
+
+def test_b6_implausible_voltage_monotonic_defer() -> None:
+    """B6: 84 V (< min_plausible 85 V) must stay at least as restrictive as 86 V."""
+    topo = load_policy(EXAMPLE_POLICY)
+    cand = CandidateJob(
+        job_id="compile_v", node_id="node_arl_1", workload_class="rust_compile_heavy"
+    )
+    snap_86 = TelemetrySnapshot(
+        generated_epoch=NOW,
+        ups={
+            "ups_primary_1500va": UPSTelemetry(
+                ups_id="ups_primary_1500va",
+                timestamp_epoch=NOW,
+                status_flags=("OL",),
+                realpower_w=400.0,
+                input_voltage_v=86.0,
+            )
+        },
+    )
+    snap_84 = TelemetrySnapshot(
+        generated_epoch=NOW,
+        ups={
+            "ups_primary_1500va": UPSTelemetry(
+                ups_id="ups_primary_1500va",
+                timestamp_epoch=NOW,
+                status_flags=("OL",),
+                realpower_w=400.0,
+                input_voltage_v=84.0,
+            )
+        },
+    )
+    dec_86 = evaluate_admission(topo, snap_86, (), cand, now_epoch=NOW)
+    dec_84 = evaluate_admission(topo, snap_84, (), cand, now_epoch=NOW)
+    assert dec_86.decision == AdmissionVerdict.DEFER
+    assert dec_84.decision == AdmissionVerdict.DEFER
+    a_84 = assess_circuit(topo, "circuit_a_15a", snap_84, (), now_epoch=NOW)
+    assert a_84.coverage == CoverageLevel.PARTIAL
+    assert a_84.limits.effective_limit_w == pytest.approx(85.0 * 15.0 * 0.80)
+
+
+def test_b8_ups_input_output_symmetry_and_efficiency_curve() -> None:
+    """B8: metered UPS output and rebuilt child output yield identical circuit input watts."""
+    raw = _raw_policy()
+    raw["ups_units"][0]["rated_va"] = 3000.0
+    raw["ups_units"][0]["nominal_watts"] = 2700.0
+    raw["ups_units"][0]["efficiency_curve"] = [
+        {"load_pct": 10.0, "efficiency": 0.90},
+        {"load_pct": 100.0, "efficiency": 0.96},
+    ]
+    topo = Topology.from_policy_dict(raw)
+    snap_metered = TelemetrySnapshot(
+        generated_epoch=NOW,
+        ups={
+            "ups_primary_1500va": UPSTelemetry(
+                ups_id="ups_primary_1500va",
+                timestamp_epoch=NOW,
+                status_flags=("OL",),
+                realpower_w=1380.0,
+                input_voltage_v=120.0,
+            )
+        },
+        nodes={
+            "node_svc_1": NodeTelemetry(node_id="node_svc_1", timestamp_epoch=NOW, wall_ups_w=100.0)
+        },
+    )
+    snap_children = TelemetrySnapshot(
+        generated_epoch=NOW,
+        ups={
+            "ups_primary_1500va": UPSTelemetry(
+                ups_id="ups_primary_1500va",
+                timestamp_epoch=NOW,
+                status_flags=("OL",),
+                input_voltage_v=120.0,
+            )
+        },
+        nodes={
+            "node_svc_1": NodeTelemetry(
+                node_id="node_svc_1", timestamp_epoch=NOW, wall_ups_w=1000.0
+            ),
+            "node_arl_1": NodeTelemetry(
+                node_id="node_arl_1", timestamp_epoch=NOW, wall_ups_w=380.0
+            ),
+        },
+    )
+    a_m = assess_circuit(topo, "circuit_a_15a", snap_metered, (), now_epoch=NOW)
+    a_c = assess_circuit(topo, "circuit_a_15a", snap_children, (), now_epoch=NOW)
+    assert a_m.measured_total_w == pytest.approx(a_c.measured_total_w, abs=1e-6)
+    # Curve interpolates below 0.96 at ~51% load, so input exceeds 1380/0.96 + 40.
+    assert a_m.measured_total_w > 1380.0 / 0.96 + 40.0
+
+
+def test_b9_p0_reserve_pct_protects_headroom_from_lower_tiers() -> None:
+    """B9: P0's 15% reserve (216 W on 15 A) is unavailable to P3, available to P0."""
+    raw = _raw_policy()
+    raw["circuits"][0]["unmeasured_allowance_w"] = 0.0
+    raw["circuits"][0]["thresholds_pct"] = {
+        "warn_pct": 95.0,
+        "shed_pct": 98.0,
+        "critical_pct": 99.5,
+        "recovery_margin_pct": 2.0,
+    }
+    raw["ups_units"][0]["rated_va"] = 4000.0
+    raw["ups_units"][0]["nominal_watts"] = 3500.0
+    topo = Topology.from_policy_dict(raw)
+
+    snap = TelemetrySnapshot(
+        generated_epoch=NOW,
+        ups={
+            "ups_primary_1500va": UPSTelemetry(
+                ups_id="ups_primary_1500va",
+                timestamp_epoch=NOW,
+                status_flags=("OL",),
+                realpower_w=1000.0 * 0.96,  # 1000 W input on circuit_a_15a
+                input_voltage_v=120.0,
+            )
+        },
+    )
+    cand_p3 = CandidateJob(
+        job_id="p3_eat_reserve",
+        node_id="node_arl_1",
+        workload_class="rust_compile_heavy",
+        priority_tier=3,
+        delta_w_override=224.1,
+        peak_inrush_w_override=224.1,
+    )
+    dec_p3 = evaluate_admission(topo, snap, (), cand_p3, now_epoch=NOW)
+    assert dec_p3.decision == AdmissionVerdict.DEFER
+    assert dec_p3.per_circuit_audit[0].tier_reserve_w == pytest.approx(216.0)
+
+    cand_p0 = CandidateJob(
+        job_id="p0_use_reserve",
+        node_id="node_svc_1",
+        workload_class="infra_control_p0",
+        priority_tier=0,
+        delta_w_override=400.0,
+        peak_inrush_w_override=400.0,
+    )
+    dec_p0 = evaluate_admission(topo, snap, (), cand_p0, now_epoch=NOW)
+    assert dec_p0.decision == AdmissionVerdict.ALLOW
+    assert dec_p0.per_circuit_audit[0].tier_reserve_w == pytest.approx(0.0)
+
+
+def test_b10_runtime_frozen_gauge_and_windowed_stale_storm() -> None:
+    """B10: TelemetryHistory activates detect_frozen_gauge and stale_event_window_s."""
+    topo = load_policy(EXAMPLE_POLICY)
+    snap = TelemetrySnapshot(
+        generated_epoch=NOW,
+        ups={
+            "ups_primary_1500va": UPSTelemetry(
+                ups_id="ups_primary_1500va",
+                timestamp_epoch=NOW,
+                status_flags=("OL",),
+                realpower_w=150.0,
+                input_voltage_v=120.0,
+            )
+        },
+        nodes={
+            "node_svc_1": NodeTelemetry(
+                node_id="node_svc_1", timestamp_epoch=NOW, wall_ups_w=120.0
+            ),
+            "node_arl_1": NodeTelemetry(
+                node_id="node_arl_1", timestamp_epoch=NOW, wall_ups_w=180.0
+            ),
+        },
+    )
+    hist_frozen = TelemetryHistory(
+        ups_samples={
+            "ups_primary_1500va": (
+                UPSHistoryPoint(epoch=NOW - 30.0, ups_w=150.0, downstream_w=150.0),
+            )
+        }
+    )
+    a_frozen = assess_circuit(topo, "circuit_a_15a", snap, (), now_epoch=NOW, history=hist_frozen)
+    assert "ups_primary_1500va" in a_frozen.frozen_collectors
+    assert a_frozen.measured_total_w > 350.0  # fell back above frozen 150 W
+
+    # 10 stale events inside stale_event_window_s (300 s) trigger STALE_STORM.
+    hist_storm = TelemetryHistory(
+        stale_event_epochs={"ups_primary_1500va": tuple(NOW - 10.0 * i for i in range(10))}
+    )
+    a_storm = assess_circuit(topo, "circuit_a_15a", snap, (), now_epoch=NOW, history=hist_storm)
+    assert a_storm.state == GridState.FAIL_CLOSED_UNKNOWN
+    assert "ups_primary_1500va" in a_storm.stale_storm_collectors
+
+    # Events older than stale_event_window_s (300 s) do NOT trigger STALE_STORM.
+    hist_old = TelemetryHistory(
+        stale_event_epochs={"ups_primary_1500va": tuple(NOW - 400.0 - i for i in range(10))}
+    )
+    a_ok = assess_circuit(topo, "circuit_a_15a", snap, (), now_epoch=NOW, history=hist_old)
+    assert a_ok.state == GridState.OK

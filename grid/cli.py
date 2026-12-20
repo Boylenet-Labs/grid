@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from grid.adapters import AdapterParseError, load_telemetry_snapshot
-from grid.model import AdmissionVerdict, CandidateJob, GridValueError, RunningJob
+from grid.model import AdmissionVerdict, CandidateJob, GridValueError, RunningJob, require_finite
 from grid.schema import (
     SchemaValidationError,
     dumps_strict_json,
@@ -75,6 +76,14 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _resolve_now_epoch(raw_now: float | None) -> float:
+    return (
+        require_finite(raw_now, "--now-epoch", min_value=0.0)
+        if raw_now is not None
+        else time.time()
+    )
+
+
 def _cmd_admit(args: argparse.Namespace) -> int:
     topology = load_policy(args.policy)
     snapshot = load_telemetry_snapshot(args.telemetry)
@@ -83,7 +92,8 @@ def _cmd_admit(args: argparse.Namespace) -> int:
         raise GridValueError(f"{args.job}: job specification must be a JSON object")
     candidate = CandidateJob.from_dict(job_raw)
     running = _load_running_jobs(snapshot.running_jobs, args.running)
-    decision = evaluate_admission(topology, snapshot, running, candidate)
+    now_epoch = _resolve_now_epoch(args.now_epoch)
+    decision = evaluate_admission(topology, snapshot, running, candidate, now_epoch=now_epoch)
     sys.stdout.write(dumps_strict_json(decision.to_dict()))
     if decision.decision == AdmissionVerdict.ALLOW:
         return EXIT_OK
@@ -96,7 +106,8 @@ def _cmd_shed(args: argparse.Namespace) -> int:
     topology = load_policy(args.policy)
     snapshot = load_telemetry_snapshot(args.telemetry)
     running = _load_running_jobs(snapshot.running_jobs, args.running)
-    plan = plan_shedding(topology, snapshot, running)
+    now_epoch = _resolve_now_epoch(args.now_epoch)
+    plan = plan_shedding(topology, snapshot, running, now_epoch=now_epoch)
     sys.stdout.write(dumps_strict_json(plan.to_dict()))
     return EXIT_OK
 
@@ -149,18 +160,34 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_admit = sub.add_parser(
         "admit",
-        help="Evaluate pre-dispatch admission (exit 0=ALLOW, 75=DEFER, 1=DENY).",
+        help="Evaluate pre-dispatch admission (exit 0=ALLOW, 75=DEFER, 1=DENY, 2=error).",
     )
     p_admit.add_argument("--policy", required=True, help="Path to grid policy JSON file.")
     p_admit.add_argument("--telemetry", required=True, help="Path to telemetry snapshot JSON.")
     p_admit.add_argument("--job", required=True, help="Path to candidate job JSON.")
     p_admit.add_argument("--running", default=None, help="Optional JSON array of running jobs.")
+    p_admit.add_argument(
+        "--now-epoch",
+        "--now",
+        dest="now_epoch",
+        type=float,
+        default=None,
+        help="Override reference wall-clock Unix epoch (defaults to live time.time()).",
+    )
     p_admit.set_defaults(func=_cmd_admit)
 
     p_shed = sub.add_parser("shed", help="Compute deterministic priority-ordered shedding plan.")
     p_shed.add_argument("--policy", required=True, help="Path to grid policy JSON file.")
     p_shed.add_argument("--telemetry", required=True, help="Path to telemetry snapshot JSON.")
     p_shed.add_argument("--running", default=None, help="Optional JSON array of running jobs.")
+    p_shed.add_argument(
+        "--now-epoch",
+        "--now",
+        dest="now_epoch",
+        type=float,
+        default=None,
+        help="Override reference wall-clock Unix epoch (defaults to live time.time()).",
+    )
     p_shed.set_defaults(func=_cmd_shed)
 
     p_sim = sub.add_parser("simulate", help="Replay a discrete-event scenario trace offline.")
@@ -188,7 +215,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         err_payload = {"valid": False, "error": str(exc), "details": list(exc.errors)}
         sys.stderr.write(dumps_strict_json(err_payload))
         return EXIT_FAIL if args.command == "validate" else EXIT_USAGE
-    except (AdapterParseError, GridValueError, KeyError, OSError) as exc:
+    except (
+        AdapterParseError,
+        GridValueError,
+        KeyError,
+        OSError,
+        UnicodeDecodeError,
+        RecursionError,
+        ValueError,
+        OverflowError,
+        AttributeError,
+    ) as exc:
         err_payload = {"error": str(exc)}
         sys.stderr.write(dumps_strict_json(err_payload))
         return EXIT_USAGE

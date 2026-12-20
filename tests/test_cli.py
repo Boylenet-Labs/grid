@@ -40,6 +40,23 @@ def test_cli_validate_ok_and_bad(tmp_path: Path) -> None:
     assert json.loads(bad_res.stderr)["valid"] is False
 
 
+def test_cli_admit_stale_without_now_epoch_fails_closed() -> None:
+    """B1: CLI defaults to live wall clock so historical 2025 snapshots DEFER (exit 75)."""
+    res = _run_cli(
+        "admit",
+        "--policy",
+        str(POLICY),
+        "--telemetry",
+        str(TELEM_NORMAL),
+        "--job",
+        str(JOB_COMPILE),
+    )
+    assert res.returncode == 75
+    data = json.loads(res.stdout)
+    assert data["decision"] == "DEFER"
+    assert "telemetry_stale_fail_closed:circuit_b_20a" in data["reasons"]
+
+
 def test_cli_admit_allow_and_deny() -> None:
     ok_res = _run_cli(
         "admit",
@@ -49,6 +66,8 @@ def test_cli_admit_allow_and_deny() -> None:
         str(TELEM_NORMAL),
         "--job",
         str(JOB_COMPILE),
+        "--now-epoch",
+        "1766260800.0",
     )
     assert ok_res.returncode == 0
     ok_data = json.loads(ok_res.stdout)
@@ -62,6 +81,8 @@ def test_cli_admit_allow_and_deny() -> None:
         str(TELEM_HIGH),
         "--job",
         str(JOB_COMPILE),
+        "--now-epoch",
+        "1766260800.0",
     )
     assert high_res.returncode == 1
     high_data = json.loads(high_res.stdout)
@@ -94,13 +115,23 @@ def test_cli_admit_defer_exit_75(tmp_path: Path) -> None:
         str(stale_snap),
         "--job",
         str(JOB_COMPILE),
+        "--now-epoch",
+        "1766260800.0",
     )
     assert res.returncode == 75
     assert json.loads(res.stdout)["decision"] == "DEFER"
 
 
 def test_cli_shed_on_battery() -> None:
-    res = _run_cli("shed", "--policy", str(POLICY), "--telemetry", str(TELEM_OB))
+    res = _run_cli(
+        "shed",
+        "--policy",
+        str(POLICY),
+        "--telemetry",
+        str(TELEM_OB),
+        "--now-epoch",
+        "1766260800.0",
+    )
     assert res.returncode == 0
     data = json.loads(res.stdout)
     assert data["shed_required"] is True
@@ -108,6 +139,22 @@ def test_cli_shed_on_battery() -> None:
     assert victims == ["codec_bg_opportunistic", "compile_rust_batch"]
     assert "control_core_p0" not in victims
     assert "bench_dual_t4_active" in data["protected_jobs"]
+
+
+def test_cli_non_utf8_and_bad_json_exit_2(tmp_path: Path) -> None:
+    bad_bytes = tmp_path / "bad_utf8.json"
+    bad_bytes.write_bytes(b"\xff\xfe\x00\x01")
+    res = _run_cli(
+        "admit",
+        "--policy",
+        str(POLICY),
+        "--telemetry",
+        str(bad_bytes),
+        "--job",
+        str(JOB_COMPILE),
+    )
+    assert res.returncode == 2
+    assert "error" in json.loads(res.stderr)
 
 
 def test_cli_simulate_json_out(tmp_path: Path) -> None:

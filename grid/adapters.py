@@ -115,16 +115,19 @@ def parse_nut_upsc(
         if not line or line.startswith("#"):
             continue
         upper = line.upper()
-        if upper.startswith("ERROR:") and (
-            "STALE" in upper or "NOCOMM" in upper or "COMMLOST" in upper
-        ):
-            flag = (
-                "DATASTALE" if "STALE" in upper else ("NOCOMM" if "NOCOMM" in upper else "COMMLOST")
-            )
+        if upper.startswith("ERROR:"):
+            if "STALE" in upper:
+                flags_err: tuple[str, ...] = ("DATASTALE", "ERROR")
+            elif "NOCOMM" in upper:
+                flags_err = ("NOCOMM", "ERROR")
+            elif "COMMLOST" in upper:
+                flags_err = ("COMMLOST", "ERROR")
+            else:
+                flags_err = ("ERROR",)
             return UPSTelemetry(
                 ups_id=ups_id,
                 timestamp_epoch=generated_epoch,
-                status_flags=(flag,),
+                status_flags=flags_err,
                 stale_flag=True,
                 error=line,
                 recent_stale_events=max(1, recent_stale_events),
@@ -308,7 +311,8 @@ def samples_to_snapshot(
         if ts is not None:
             timestamps.append(ts)
             prev = bucket.get("timestamp_epoch")
-            if prev is None or ts > prev:
+            # Keep oldest per-device timestamp so a fresh metric cannot mask a stale power sample.
+            if prev is None or ts < prev:
                 bucket["timestamp_epoch"] = ts
         return bucket
 
@@ -317,7 +321,7 @@ def samples_to_snapshot(
         if ts is not None:
             timestamps.append(ts)
             prev = bucket.get("timestamp_epoch")
-            if prev is None or ts > prev:
+            if prev is None or ts < prev:
                 bucket["timestamp_epoch"] = ts
         return bucket
 
@@ -347,15 +351,21 @@ def samples_to_snapshot(
             else:
                 bucket["load_pct"] = s.value
         elif s.name == "boylenet_grid_ups_on_battery" and uid:
-            _ups_bucket(uid, s.timestamp_epoch)
-            if s.value >= 0.5:
+            bucket = _ups_bucket(uid, s.timestamp_epoch)
+            if not math.isfinite(s.value):
+                bucket["stale_flag"] = True
+                bucket["error"] = "non_finite_on_battery"
+            elif s.value >= 0.5:
                 ups_flags[uid].add("OB")
                 ups_flags[uid].discard("OL")
             else:
                 ups_flags[uid].add("OL")
         elif s.name == "boylenet_grid_ups_low_battery" and uid:
-            _ups_bucket(uid, s.timestamp_epoch)
-            if s.value >= 0.5:
+            bucket = _ups_bucket(uid, s.timestamp_epoch)
+            if not math.isfinite(s.value):
+                bucket["stale_flag"] = True
+                bucket["error"] = "non_finite_low_battery"
+            elif s.value >= 0.5:
                 ups_flags[uid].add("LB")
         elif (
             s.name in {"boylenet_grid_ups_input_voltage_volts", "nut_ups_input_voltage_volts"}
@@ -394,7 +404,7 @@ def samples_to_snapshot(
                 bucket["stale_flag"] = True
                 bucket["error"] = "non_finite_or_negative_value"
                 continue
-            prov = s.labels.get("provenance", "wall_ups_w")
+            prov = s.labels.get("provenance")
             field_map = {
                 "wall_ups_w": "wall_ups_w",
                 "ups_direct": "wall_ups_w",
@@ -410,8 +420,12 @@ def samples_to_snapshot(
                 "nvml_board_w": "nvml_board_w",
                 "nvml_board": "nvml_board_w",
             }
-            if prov in field_map:
-                bucket[field_map[prov]] = s.value
+            if prov is None or prov not in field_map:
+                # Fail closed: never assume missing or unknown provenance is direct wall power.
+                bucket["stale_flag"] = True
+                bucket["error"] = "missing_or_unknown_provenance"
+                continue
+            bucket[field_map[prov]] = s.value
         elif s.name == "boylenet_grid_node_temperature_celsius" and nid:
             bucket = _node_bucket(nid, s.timestamp_epoch)
             if math.isfinite(s.value):
@@ -425,7 +439,7 @@ def samples_to_snapshot(
 
     ups_map: dict[str, UPSTelemetry] = {}
     for uid, fields in ups_fields.items():
-        flags = ups_flags.get(uid) or {"OL"}
+        flags = ups_flags.get(uid) or {"UNKNOWN"}
         fields["status_flags"] = tuple(sorted(flags))
         ups_map[uid] = UPSTelemetry.from_dict(uid, fields)
 

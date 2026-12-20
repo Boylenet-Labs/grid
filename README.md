@@ -15,11 +15,11 @@ Offline, dry-run electrical-graph constraint solver and power-aware admission/sh
   - UPS units (`VA`/`W` rating, power factor, passthrough efficiency, battery runtime and `OB`/`LB` policies), optional PDUs, and compute nodes (PSU efficiency curves, idle baseline, board overhead, `2n`/`n_plus_1` failover feeds, thermal/clock-ratio throttling detection).
   - Explicit telemetry provenance (`wall_ups_w`, `ups_load_pct`, `pdu_outlet_w`, `redfish_psu_w`, `ipmi_dcmi_w`, `rapl_psys_w`, `rapl_pkg_w`, `nvml_board_w`, `tdp_fallback`) with conservative safety-factor multipliers when only silicon/board telemetry is available.
 - **Admission & Priority Shedding Solver (`grid/solver.py`):**
-  - Non-double-counted DAG circuit roll-up (`max(meter_w, children / eta)`).
-  - `evaluate_admission(topology, live_telemetry, running_jobs, candidate_job)` returns `ALLOW`, `DEFER`, or `DENY` with exact bottleneck ID, available/required headroom watts, retry interval, provenance, and recovery recommendation.
-  - Fail-closed freshness guards: missing timestamp, age expiration, forward clock skew, NUT `DATASTALE` / `STALE_STORM`, and frozen-gauge detection.
+  - Unit-consistent, non-double-counted DAG circuit roll-up (`max(meter_w, children) / eta(load)`), using `UPSSpec.efficiency_curve` or `passthrough_efficiency` on the input side.
+  - `evaluate_admission(topology, live_telemetry, running_jobs, candidate_job, *, now_epoch=..., history=...)` returns `ALLOW`, `DEFER`, or `DENY` with exact bottleneck ID, available/required headroom watts, retry interval, provenance, and recovery recommendation. Enforces higher-priority `reserve_pct_of_continuous` budgets and `2n`/`n_plus_1` single-fault failover reserves across measured, idle, and job loads.
+  - Fail-closed freshness guards: per-sample timestamps required (no inheritance of snapshot clock), age expiration against live `time.time()` (or explicit `--now-epoch`), forward clock skew, NUT `DATASTALE` / `ERROR` / `UNKNOWN` / windowed `STALE_STORM`, implausible-voltage monotonic derating, and `TelemetryHistory`-backed frozen-gauge detection (`detect_frozen_gauge`).
   - Shared-package sub-linear superposition (`shared_package_group`, `superposition_factor`) and dual-circuit isolation (jobs on Circuit A are never blocked by Circuit B unless dual-corded or sharing an explicit panel cap).
-  - `plan_shedding(topology, live_telemetry, running_jobs)` computes a deterministic minimum-disruption priority-ordered shed plan (highest `drain_order`, lowest priority tier, checkpointable first, largest freed watts first, newest start first, lexical `job_id` tie-break) while strictly protecting `P0` services and `protected_reservation` jobs.
+  - `plan_shedding(topology, live_telemetry, running_jobs, *, now_epoch=..., history=...)` computes a deterministic minimum-disruption priority-ordered shed plan (highest `drain_order`, lowest priority tier, checkpointable first, largest freed watts first, newest start first, lexical `job_id` tie-break) with separate measured/reserved ledgers (no double-credit on dual-corded victims) while strictly protecting `P0` services and `protected_reservation` jobs.
 - **Read-Only Telemetry Adapters (`grid/adapters.py`):**
   - Offline parsers for NUT `upsc` key-value output (including `DATASTALE` and `Error: Data stale`), Prometheus text exposition format, and Prometheus HTTP API vector JSON exports.
 - **Discrete-Event Trace Simulator (`grid/simulator.py`):**
@@ -31,16 +31,20 @@ Offline, dry-run electrical-graph constraint solver and power-aware admission/sh
 # Validate policy schema and DAG invariants
 python3 -m grid.cli validate examples/policy_dual_circuit.json
 
-# Pre-dispatch admission check (exit 0=ALLOW, 75=DEFER, 1=DENY)
+# Pre-dispatch admission check (defaults to live time.time(); stale snapshots DEFER exit 75)
+# Pass --now-epoch only for deterministic replay of historical fixtures.
+# Exit codes: 0=ALLOW, 75=DEFER, 1=DENY, 2=invalid input/usage error.
 python3 -m grid.cli admit \
   --policy examples/policy_dual_circuit.json \
   --telemetry examples/telemetry_normal.json \
-  --job examples/job_rust_compile.json
+  --job examples/job_rust_compile.json \
+  --now-epoch 1766260800.0
 
 # Compute deterministic priority-ordered shedding plan
 python3 -m grid.cli shed \
   --policy examples/policy_dual_circuit.json \
-  --telemetry examples/telemetry_on_battery.json
+  --telemetry examples/telemetry_on_battery.json \
+  --now-epoch 1766260800.0
 
 # Replay dual-GPU benchmark + heavy Rust compile spike trace
 python3 -m grid.cli simulate \

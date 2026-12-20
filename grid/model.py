@@ -78,7 +78,10 @@ NON_WALL_SILICON_PROVENANCES: Final[frozenset[Provenance]] = frozenset(
     }
 )
 
-STALE_UPS_FLAGS: Final[frozenset[str]] = frozenset({"DATASTALE", "NOCOMM", "COMMLOST"})
+STALE_UPS_FLAGS: Final[frozenset[str]] = frozenset(
+    {"DATASTALE", "NOCOMM", "COMMLOST", "UNKNOWN", "ERROR"}
+)
+CRITICAL_UPS_FLAGS: Final[frozenset[str]] = frozenset({"OVER", "FSD", "OFF"})
 DEFAULT_PSU_EFFICIENCY: Final[float] = 0.88
 
 
@@ -133,6 +136,12 @@ def optional_finite(
     if value is None:
         return None
     return require_finite(value, name, min_value=min_value, max_value=max_value)
+
+
+def _require_bool(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise GridValueError(f"{name} must be a boolean, got {type(value).__name__}")
+    return value
 
 
 def _as_str_tuple(raw: Any, name: str) -> tuple[str, ...]:
@@ -317,6 +326,7 @@ class CircuitLimits:
     shed_w: float
     critical_w: float
     fast_trip_w: float
+    voltage_implausible: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -328,6 +338,7 @@ class CircuitLimits:
             "effective_limit_w": round(self.effective_limit_w, 3),
             "trip_limit_w": round(self.trip_limit_w, 3),
             "brownout_active": self.brownout_active,
+            "voltage_implausible": self.voltage_implausible,
             "warn_w": round(self.warn_w, 3),
             "shed_w": round(self.shed_w, 3),
             "critical_w": round(self.critical_w, 3),
@@ -359,9 +370,18 @@ def compute_circuit_limits(
         nominal_continuous_w = computed_cont_w
 
     effective_voltage = circuit.nominal_voltage_v
+    voltage_implausible = False
     if live_voltage_v is not None:
         bounds = circuit.voltage_bounds_v
-        if bounds.min_plausible_v <= live_voltage_v <= bounds.max_plausible_v:
+        if live_voltage_v < bounds.min_plausible_v:
+            # Fail closed and monotonic: clamp deep/implausible sags at min_plausible_v
+            # rather than reverting upward to nominal voltage.
+            effective_voltage = bounds.min_plausible_v
+            voltage_implausible = True
+        elif live_voltage_v > bounds.max_plausible_v:
+            effective_voltage = circuit.nominal_voltage_v
+            voltage_implausible = True
+        else:
             effective_voltage = min(live_voltage_v, circuit.nominal_voltage_v)
 
     brownout_active = effective_voltage < circuit.voltage_bounds_v.brownout_derate_v
@@ -390,6 +410,7 @@ def compute_circuit_limits(
         shed_w=effective_limit_w * (circuit.thresholds_pct.shed_pct / 100.0),
         critical_w=effective_limit_w * (circuit.thresholds_pct.critical_pct / 100.0),
         fast_trip_w=trip_limit_w * (fast_trip_pct_of_trip_limit / 100.0),
+        voltage_implausible=voltage_implausible,
     )
 
 
@@ -445,8 +466,21 @@ class UPSSpec:
         """Conservative rated continuous active-watt ceiling for the UPS."""
         va_ceiling = self.rated_va * self.power_factor
         if self.nominal_watts is not None:
-            return self.nominal_watts
+            return min(self.nominal_watts, va_ceiling)
         return va_ceiling
+
+
+def ups_input_power_w(spec: UPSSpec, output_w: float) -> float:
+    """Convert UPS output active watts to AC input watts using curve or passthrough eta."""
+    if output_w <= 0.0:
+        return 0.0
+    load_pct = (output_w / max(spec.rated_active_ceiling_w, 1.0)) * 100.0
+    eta = interpolate_efficiency(
+        spec.efficiency_curve,
+        load_pct,
+        default=spec.passthrough_efficiency,
+    )
+    return output_w / eta
 
 
 @dataclass(frozen=True, slots=True)
@@ -579,7 +613,7 @@ class UPSTelemetry:
 
     ups_id: str
     timestamp_epoch: float | None = None
-    status_flags: tuple[str, ...] = ("OL",)
+    status_flags: tuple[str, ...] = ("UNKNOWN",)
     realpower_w: float | None = None
     load_pct: float | None = None
     nominal_watts_reported: float | None = None
@@ -630,6 +664,10 @@ class UPSTelemetry:
         return "LB" in self.normalized_flags or "LOWBATT" in self.normalized_flags
 
     @property
+    def is_critical_flag(self) -> bool:
+        return bool(self.normalized_flags & CRITICAL_UPS_FLAGS)
+
+    @property
     def has_datastale(self) -> bool:
         return self.stale_flag or bool(self.normalized_flags & STALE_UPS_FLAGS)
 
@@ -659,11 +697,13 @@ class UPSTelemetry:
 
     @classmethod
     def from_dict(cls, ups_id: str, data: dict[str, Any]) -> UPSTelemetry:
-        raw_flags = data.get("status_flags", data.get("status", ("OL",)))
-        if isinstance(raw_flags, str):
-            flags = tuple(tok for tok in raw_flags.split() if tok)
+        raw_flags = data.get("status_flags", data.get("status"))
+        if raw_flags is None:
+            flags: tuple[str, ...] = ("UNKNOWN",)
+        elif isinstance(raw_flags, str):
+            flags = tuple(tok for tok in raw_flags.split() if tok) or ("UNKNOWN",)
         else:
-            flags = _as_str_tuple(raw_flags, f"ups[{ups_id}].status_flags")
+            flags = _as_str_tuple(raw_flags, f"ups[{ups_id}].status_flags") or ("UNKNOWN",)
         stale_raw = data.get("recent_stale_events", 0)
         if isinstance(stale_raw, bool) or not isinstance(stale_raw, int) or stale_raw < 0:
             raise GridValueError(f"ups[{ups_id}].recent_stale_events must be a non-negative int")
@@ -699,10 +739,10 @@ class UPSTelemetry:
             battery_runtime_s=optional_finite(
                 data.get("battery_runtime_s"), f"ups[{ups_id}].battery_runtime_s", min_value=0.0
             ),
-            stale_flag=bool(data.get("stale_flag", False)),
+            stale_flag=_require_bool(data.get("stale_flag", False), f"ups[{ups_id}].stale_flag"),
             error=str(data["error"]) if data.get("error") is not None else None,
             recent_stale_events=stale_raw,
-            frozen_flag=bool(data.get("frozen_flag", False)),
+            frozen_flag=_require_bool(data.get("frozen_flag", False), f"ups[{ups_id}].frozen_flag"),
         )
 
 
@@ -800,7 +840,7 @@ class NodeTelemetry:
                 min_value=0.0,
                 max_value=2.0,
             ),
-            stale_flag=bool(data.get("stale_flag", False)),
+            stale_flag=_require_bool(data.get("stale_flag", False), f"node[{node_id}].stale_flag"),
             error=str(data["error"]) if data.get("error") is not None else None,
         )
 
@@ -842,7 +882,12 @@ def estimate_node_wall_power(
     sample: NodeTelemetry | None,
 ) -> NodePowerEstimate:
     """Convert node telemetry to conservative wall-watt power without conflating rails."""
-    if sample is None or sample.stale_flag or not sample.has_any_power_reading:
+    if (
+        sample is None
+        or sample.stale_flag
+        or sample.error is not None
+        or not sample.has_any_power_reading
+    ):
         return NodePowerEstimate(
             node_id=node.id,
             raw_w=node.tdp_fallback_w,
@@ -949,6 +994,23 @@ def detect_frozen_gauge(
     ups_unchanged = math.isclose(prev_ups_w, curr_ups_w, rel_tol=0.0, abs_tol=1e-6)
     downstream_shift = abs(curr_downstream_w - prev_downstream_w)
     return ups_unchanged and downstream_shift >= delta_threshold_w
+
+
+@dataclass(frozen=True, slots=True)
+class UPSHistoryPoint:
+    """Single historical observation pairing UPS output watts with downstream watts."""
+
+    epoch: float
+    ups_w: float
+    downstream_w: float
+
+
+@dataclass(frozen=True, slots=True)
+class TelemetryHistory:
+    """Windowed telemetry history for stale-storm and frozen-gauge detection."""
+
+    ups_samples: dict[str, tuple[UPSHistoryPoint, ...]] = field(default_factory=dict)
+    stale_event_epochs: dict[str, tuple[float, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1078,14 +1140,18 @@ class RunningJob:
                 data.get("started_epoch", 0.0), "started_epoch", min_value=0.0
             ),
             preemptible=(
-                bool(data["preemptible"]) if data.get("preemptible") is not None else None
+                _require_bool(data["preemptible"], "preemptible")
+                if data.get("preemptible") is not None
+                else None
             ),
             checkpoint_supported=(
-                bool(data["checkpoint_supported"])
+                _require_bool(data["checkpoint_supported"], "checkpoint_supported")
                 if data.get("checkpoint_supported") is not None
                 else None
             ),
-            protected_reservation=bool(data.get("protected_reservation", False)),
+            protected_reservation=_require_bool(
+                data.get("protected_reservation", False), "protected_reservation"
+            ),
             tags=_as_str_tuple(data.get("tags"), "tags"),
         )
 
@@ -1151,7 +1217,9 @@ class CandidateJob:
             expected_duration_s=require_finite(
                 data.get("expected_duration_s", 60.0), "expected_duration_s", min_value=0.0
             ),
-            protected_reservation=bool(data.get("protected_reservation", False)),
+            protected_reservation=_require_bool(
+                data.get("protected_reservation", False), "protected_reservation"
+            ),
             tags=_as_str_tuple(data.get("tags"), "tags"),
         )
 

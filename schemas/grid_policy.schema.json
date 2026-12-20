@@ -1243,7 +1243,8 @@
           "type": "number",
           "minimum": 0.0,
           "maximum": 50.0,
-          "default": 0.0
+          "default": 0.0,
+          "description": "Percentage of effective continuous circuit capacity reserved for this tier and unavailable to lower-priority tiers (tier > this tier)."
         }
       }
     },

@@ -156,7 +156,15 @@ def test_semantic_rejects_feed_share_sum_above_one() -> None:
         {"circuit_id": "circuit_b_20a", "ups_id": "ups_secondary_1500va", "feed_share": 0.6},
     ]
     errors = validate_policy_dict(policy)
-    assert any("exceeds 1.0" in e for e in errors)
+    assert any("must equal 1.0" in e for e in errors)
+
+
+def test_semantic_rejects_single_psu_feed_share_below_one() -> None:
+    """B11: single-PSU feed_share < 1.0 must fail validation (cannot silently halve load)."""
+    policy = _base_policy()
+    policy["nodes"][3]["circuit_feeds"][0]["feed_share"] = 0.5
+    errors = validate_policy_dict(policy)
+    assert any("must equal 1.0" in e for e in errors)
 
 
 def test_semantic_rejects_duplicate_ids_and_unknown_tier() -> None:

@@ -71,12 +71,43 @@ def test_brownout_voltage_sag_derates_circuit() -> None:
     assert limits.effective_limit_w < 1440.0
 
 
-def test_implausible_voltage_ignored() -> None:
+def test_implausible_voltage_fails_closed_monotonically() -> None:
+    """B6: voltages below min_plausible_v clamp at min_plausible_v instead of nominal."""
     topo = load_policy(EXAMPLE_POLICY)
     circuit = topo.circuits["circuit_a_15a"]
-    limits = compute_circuit_limits(circuit, live_voltage_v=12.0)
-    assert not limits.brownout_active
-    assert math.isclose(limits.effective_limit_w, 1440.0, abs_tol=1e-6)
+    limits_84 = compute_circuit_limits(circuit, live_voltage_v=84.0)
+    limits_86 = compute_circuit_limits(circuit, live_voltage_v=86.0)
+    assert limits_84.voltage_implausible
+    assert limits_84.brownout_active
+    assert math.isclose(limits_84.effective_limit_w, 85.0 * 15.0 * 0.80, abs_tol=1e-6)
+    assert limits_84.effective_limit_w < limits_86.effective_limit_w
+
+    limits_high = compute_circuit_limits(circuit, live_voltage_v=240.0)
+    assert limits_high.voltage_implausible
+    assert math.isclose(limits_high.effective_limit_w, 1440.0, abs_tol=1e-6)
+
+
+def test_ups_default_status_and_strict_bools_and_va_ceiling() -> None:
+    """B2 / N8 / N17: missing UPS status defaults UNKNOWN; string 'false' rejected."""
+    from grid.model import RunningJob
+
+    missing_status = UPSTelemetry.from_dict("ups_x", {"realpower_w": 100.0})
+    assert missing_status.status_flags == ("UNKNOWN",)
+    assert missing_status.has_datastale
+
+    with pytest.raises(GridValueError):
+        RunningJob.from_dict(
+            {
+                "job_id": "j1",
+                "node_id": "n1",
+                "workload_class": "wc1",
+                "protected_reservation": "false",
+            }
+        )
+
+    topo = load_policy(EXAMPLE_POLICY)
+    tight_va_ups = replace(topo.ups_units["ups_primary_1500va"], rated_va=1000.0, power_factor=0.80)
+    assert tight_va_ups.rated_active_ceiling_w == pytest.approx(800.0)
 
 
 def test_ups_effective_meter_conservative_reconciliation() -> None:

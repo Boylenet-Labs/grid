@@ -140,5 +140,49 @@ def test_brownout_and_on_battery_transitions() -> None:
     states = [(t["circuit_id"], t["to_state"]) for t in report.state_transitions]
     assert ("circuit_a_15a", "WARN") in states
     assert ("circuit_a_15a", "SHED") in states
-    assert ("circuit_a_15a", "WARN") in states
     assert report.breaker_trips == 0
+
+
+def test_simulator_detects_frozen_gauge_at_runtime() -> None:
+    """B10: pinned constant UPS register + downstream node jump triggers frozen_gauge."""
+    topo = load_policy(EXAMPLE_POLICY)
+    scenario = {
+        "scenario_id": "frozen_gauge_runtime",
+        "start_epoch": 1766260800.0,
+        "duration_s": 40.0,
+        "step_s": 5.0,
+        "initial_telemetry": {
+            "generated_epoch": 1766260800.0,
+            "ups": {
+                "ups_primary_1500va": {
+                    "status_flags": ["OL"],
+                    "input_voltage_v": 120.0,
+                    "battery_charge_pct": 100.0,
+                    "battery_runtime_s": 1800.0,
+                }
+            },
+            "nodes": {
+                "node_svc_1": {"wall_ups_w": 60.0},
+                "node_arl_1": {"wall_ups_w": 60.0},
+            },
+        },
+        "events": [
+            {
+                "t_s": 0.0,
+                "type": "ups_update",
+                "ups_id": "ups_primary_1500va",
+                "pinned_realpower_w": 120.0,
+            },
+            {
+                "t_s": 10.0,
+                "type": "node_update",
+                "node_id": "node_arl_1",
+                "wall_ups_w": 180.0,
+            },
+        ],
+    }
+    report = simulate_scenario(topo, scenario)
+    assert any(
+        t["circuit_id"] == "circuit_a_15a" and t["to_state"] == "SHED"
+        for t in report.state_transitions
+    )

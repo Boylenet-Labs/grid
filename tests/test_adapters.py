@@ -42,6 +42,12 @@ def test_parse_nut_upsc_datastale_and_ob_lb() -> None:
     assert err_sample.has_datastale
     assert err_sample.recent_stale_events == 1
 
+    # B2: any NUT ERROR: line (e.g., Driver not connected) must fail closed.
+    drv_err = parse_nut_upsc("Error: Driver not connected\n", ups_id="ups_secondary_1500va")
+    assert drv_err.stale_flag
+    assert drv_err.has_datastale
+    assert drv_err.error == "Error: Driver not connected"
+
     flag_sample = parse_nut_upsc(
         "ups.status: OB LB DISCHRG\nups.load: 65\nbattery.charge: 12\nbattery.runtime: 95\n",
         ups_id="ups_secondary_1500va",
@@ -50,6 +56,21 @@ def test_parse_nut_upsc_datastale_and_ob_lb() -> None:
     assert flag_sample.is_low_battery
     assert flag_sample.realpower_w is None
     assert flag_sample.load_pct == pytest.approx(65.0)
+
+
+def test_prometheus_missing_provenance_and_min_timestamp() -> None:
+    """B7 & N6: missing provenance fails closed; per-device ts uses min (oldest)."""
+    missing_prov = (
+        'boylenet_grid_node_power_watts{node="node_build_1"} 180.0 1766260800000\n'
+        'boylenet_grid_ups_power_watts{ups="ups_primary_1500va"} 250.0 1766260700000\n'
+        'boylenet_grid_ups_on_battery{ups="ups_primary_1500va"} 0 1766260800000\n'
+    )
+    snap = parse_prometheus_text_to_snapshot(missing_prov)
+    node = snap.nodes["node_build_1"]
+    assert node.stale_flag
+    assert node.wall_ups_w is None
+    assert node.error == "missing_or_unknown_provenance"
+    assert snap.ups["ups_primary_1500va"].timestamp_epoch == pytest.approx(1766260700.0)
 
 
 @pytest.mark.parametrize(

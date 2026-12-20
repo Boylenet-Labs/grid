@@ -45,8 +45,11 @@ def loads_strict_json(raw_text: str, *, source: str = "<string>") -> Any:
         )
     except SchemaValidationError as exc:
         raise SchemaValidationError(f"{source}: {exc}", errors=(f"{source}: {exc}",)) from exc
-    except json.JSONDecodeError as exc:
-        msg = f"{source}: invalid JSON at line {exc.lineno} col {exc.colno}: {exc.msg}"
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        if isinstance(exc, json.JSONDecodeError):
+            msg = f"{source}: invalid JSON at line {exc.lineno} col {exc.colno}: {exc.msg}"
+        else:
+            msg = f"{source}: invalid JSON payload: {exc}"
         raise SchemaValidationError(msg, errors=(msg,)) from exc
 
 
@@ -55,8 +58,8 @@ def load_strict_json_file(path: Path | str) -> Any:
     file_path = Path(path)
     try:
         text = file_path.read_text(encoding="utf-8")
-    except OSError as exc:
-        msg = f"{file_path}: failed to read file: {exc}"
+    except (OSError, UnicodeDecodeError) as exc:
+        msg = f"{file_path}: failed to read UTF-8 file: {exc}"
         raise SchemaValidationError(msg, errors=(msg,)) from exc
     return loads_strict_json(text, source=str(file_path))
 
@@ -273,9 +276,9 @@ def validate_topology_invariants(policy: dict[str, Any]) -> list[str]:
                         f"nodes[{nid}].circuit_feeds[{f_idx}]: pdu_id {fpid!r} parent UPS does "
                         f"not match ups_id {f_ups!r}"
                     )
-        if share_sum > 1.0 + 1e-6:
+        if abs(share_sum - 1.0) > 1e-6:
             errors.append(
-                f"nodes[{nid}]: sum of circuit_feeds feed_share ({share_sum}) exceeds 1.0"
+                f"nodes[{nid}]: sum of circuit_feeds feed_share ({share_sum}) must equal 1.0"
             )
 
     # Priority tiers

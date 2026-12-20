@@ -1,0 +1,22 @@
+# Citation File Format (CFF) 1.2.0
+cff-version: 1.2.0
+title: "Boylenet Grid"
+message: "If you use Boylenet Grid in research, benchmarks, or engineering work, please cite it using the metadata below."
+type: software
+authors:
+  - family-names: Boyle
+    given-names: Matthew
+    affiliation: "Boylenet Labs"
+repository-code: "https://github.com/Boylenet-Labs/grid"
+url: "https://github.com/Boylenet-Labs/grid"
+abstract: "Electrical-graph constraint solver and dry-run power-aware admission/shedding simulator for heterogeneous compute labs."
+keywords:
+  - power
+  - electrical-graph
+  - ups
+  - admission-control
+  - scheduling
+  - simulator
+license: Apache-2.0
+version: "0.1.0"
+date-released: "2026-12-20"

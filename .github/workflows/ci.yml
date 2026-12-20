@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and dev dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
+
+      - name: Lint with ruff
+        run: ruff check .
+
+      - name: Check formatting with ruff
+        run: ruff format --check .
+
+      - name: Type-check with mypy
+        run: mypy --strict grid
+
+      - name: Run tests
+        run: pytest -v
+
+      - name: Validate example policy
+        run: grid validate examples/policy_dual_circuit.json
+
+      - name: Smoke-test admission solver
+        run: >
+          grid admit
+          --policy examples/policy_dual_circuit.json
+          --telemetry examples/telemetry_normal.json
+          --job examples/job_rust_compile.json
+          --now-epoch 1766260800.0
+
+      - name: Smoke-test discrete-event simulator
+        run: >
+          grid simulate
+          --policy examples/policy_dual_circuit.json
+          --scenario examples/scenario_dual_t4_compile_spike.json

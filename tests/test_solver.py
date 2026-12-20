@@ -934,3 +934,54 @@ def test_b10_runtime_frozen_gauge_and_windowed_stale_storm() -> None:
     )
     a_ok = assess_circuit(topo, "circuit_a_15a", snap, (), now_epoch=NOW, history=hist_old)
     assert a_ok.state == GridState.OK
+
+
+def test_r2_b1_2n_failover_critical_circuit_sheds_and_stays_consistent() -> None:
+    """R2-B1: plan_shedding seeds failover_reserve_w on the same occupied_w basis."""
+    topo = _make_2n_topology()
+    snap = TelemetrySnapshot(
+        generated_epoch=NOW,
+        ups={
+            "ups_primary_1500va": UPSTelemetry(
+                ups_id="ups_primary_1500va",
+                timestamp_epoch=NOW,
+                status_flags=("OL",),
+                realpower_w=864.0,  # 900.0 W input + 40.0 W allowance = 940.0 W
+                input_voltage_v=120.0,
+            ),
+            "ups_secondary_1500va": UPSTelemetry(
+                ups_id="ups_secondary_1500va",
+                timestamp_epoch=NOW,
+                status_flags=("OL",),
+                realpower_w=600.0,
+                input_voltage_v=120.0,
+            ),
+        },
+        nodes={
+            "node_dual_2n": NodeTelemetry(
+                node_id="node_dual_2n", timestamp_epoch=NOW, wall_ups_w=1000.0
+            )
+        },
+    )
+    running = [
+        RunningJob(
+            job_id="p3_2n_300w",
+            node_id="node_dual_2n",
+            workload_class="rust_compile_heavy",
+            priority_tier=3,
+            delta_w_override=300.0,
+        )
+    ]
+    pre = assess_circuit(topo, "circuit_a_15a", snap, running, now_epoch=NOW)
+    assert pre.state == GridState.CRITICAL
+    assert pre.occupied_w == pytest.approx(1440.0)
+
+    plan = plan_shedding(topo, snap, running, now_epoch=NOW, circuit_ids=("circuit_a_15a",))
+    assert plan.shed_required is True
+    assert [v.job_id for v in plan.victims] == ["p3_2n_300w"]
+    assert plan.victims[0].estimated_freed_w == pytest.approx(150.0)
+
+    remaining = [j for j in running if j.job_id not in {v.job_id for v in plan.victims}]
+    post = assess_circuit(topo, "circuit_a_15a", snap, remaining, now_epoch=NOW)
+    assert plan.circuits[0].starting_w == pytest.approx(pre.occupied_w)
+    assert plan.circuits[0].projected_post_shed_w >= post.occupied_w - 1e-6

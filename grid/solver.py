@@ -1752,7 +1752,8 @@ def plan_shedding(
             ]
         ] = []
 
-        measured_dominant = assessment.measured_total_w >= assessment.baseline_plus_jobs_w
+        measured_with_failover_w = assessment.measured_total_w + assessment.failover_reserve_w
+        measured_dominant = measured_with_failover_w >= assessment.baseline_plus_jobs_w
 
         for job in circuit_jobs:
             if job.workload_class not in topology.workload_classes:
@@ -1817,13 +1818,13 @@ def plan_shedding(
 
         eligible.sort(key=lambda item: item[0])
 
-        # Track measured and reserved ledgers separately so dual-corded victims never
-        # receive double-credit against steady-state measured circuit load.
-        measured_ledger_w = assessment.measured_total_w
+        # Track steady measured, failover reserve, and reserved ledgers separately on the
+        # exact same occupied_w basis used by assess_circuit so R2-B1/B5 stay consistent.
+        steady_measured_w = assessment.measured_total_w
+        failover_reserve_ledger_w = assessment.failover_reserve_w
+        measured_ledger_w = steady_measured_w + failover_reserve_ledger_w
         reserved_ledger_w = assessment.baseline_plus_jobs_w
-        starting_w = (
-            assessment.measured_total_w if measured_dominant else assessment.baseline_plus_jobs_w
-        )
+        starting_w = assessment.occupied_w
         freed_total = 0.0
         victims: list[ShedAction] = []
         fast_kill = state == GridState.CRITICAL and (
@@ -1869,11 +1870,27 @@ def plan_shedding(
             failover_share = _effective_job_share(node, cid, failover_mode=True)
             measured_freed_w = node_freed_w * measured_share
             reserved_freed_w = node_freed_w * failover_share
+            failover_freed_w = 0.0
+            if node.is_redundant_feed and not peer_fault:
+                peer_share = max(0.0, 1.0 - measured_share)
+                node_est = next(
+                    (ne for ne in assessment.node_estimates if ne.node_id == node.id), None
+                )
+                wall_floor = (
+                    node_est.wall_conservative_w
+                    if (node_est is not None and node_est.provenance != Provenance.TDP_FALLBACK)
+                    else 0.0
+                )
+                floor_before = max(wall_floor, node.idle_baseline_w + before_node)
+                floor_after = max(wall_floor, node.idle_baseline_w + after_node)
+                failover_freed_w = max(0.0, floor_before - floor_after) * peer_share
             reported_freed_w = measured_freed_w if measured_dominant else reserved_freed_w
 
             active_jobs = remaining
             already_shed_ids.add(job.job_id)
-            measured_ledger_w = max(0.0, measured_ledger_w - measured_freed_w)
+            steady_measured_w = max(0.0, steady_measured_w - measured_freed_w)
+            failover_reserve_ledger_w = max(0.0, failover_reserve_ledger_w - failover_freed_w)
+            measured_ledger_w = steady_measured_w + failover_reserve_ledger_w
             reserved_ledger_w = max(0.0, reserved_ledger_w - reserved_freed_w)
             freed_total += reported_freed_w
             for uid in list(ups_occ_map):
@@ -1922,7 +1939,10 @@ def plan_shedding(
             order_counter += 1
 
         all_actions.extend(victims)
-        current_w = max(measured_ledger_w, reserved_ledger_w)
+        post_assessment = assess_circuit(
+            topology, cid, live_telemetry, active_jobs, now_epoch=ref_now, history=history
+        )
+        current_w = max(measured_ledger_w, reserved_ledger_w, post_assessment.occupied_w)
         residual_w = max(0.0, current_w - target_w)
         circuit_plans.append(
             CircuitShedPlan(

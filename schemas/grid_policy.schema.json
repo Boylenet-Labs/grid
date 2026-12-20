@@ -1,0 +1,1359 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://boylenet-labs.example/schemas/grid_policy/1.0.0/grid_policy.schema.json",
+  "title": "Boylenet Grid Power-Aware Orchestration Policy",
+  "description": "Strict RFC 8259 configuration schema for Boylenet Grid electrical circuits, UPS/PDU topology, heterogeneous compute nodes, workload power classes, admission state machine thresholds, priority tiers, integrations, and chaos/shadow profiles.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "policy_id",
+    "defaults",
+    "circuits",
+    "ups_units",
+    "nodes",
+    "workload_classes",
+    "priority_tiers"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0.0",
+      "description": "Semantic version of the Boylenet Grid policy schema."
+    },
+    "policy_id": {
+      "$ref": "#/$defs/identifier",
+      "description": "Globally unique policy identifier."
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "environment": {
+          "type": "string",
+          "enum": ["dev", "staging", "lab", "production"]
+        },
+        "labels": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-zA-Z0-9._/-]{1,63}$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 128
+          }
+        }
+      }
+    },
+    "defaults": {
+      "$ref": "#/$defs/defaults_config"
+    },
+    "circuits": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Branch electrical circuits managed by this policy. IDs must be unique.",
+      "items": {
+        "$ref": "#/$defs/circuit_spec"
+      }
+    },
+    "ups_units": {
+      "type": "array",
+      "description": "Uninterruptible Power Supplies forming the power distribution DAG. May be empty for unbacked metered lab racks.",
+      "items": {
+        "$ref": "#/$defs/ups_spec"
+      }
+    },
+    "pdus": {
+      "type": "array",
+      "description": "Optional rack PDUs or smart power strips downstream of a circuit or UPS.",
+      "items": {
+        "$ref": "#/$defs/pdu_spec"
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Heterogeneous compute hosts attributed to one or more circuit/UPS/PDU feeds.",
+      "items": {
+        "$ref": "#/$defs/node_spec"
+      }
+    },
+    "workload_classes": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Workload power and admission profiles used by the lease controller and estimator.",
+      "items": {
+        "$ref": "#/$defs/workload_class_spec"
+      }
+    },
+    "priority_tiers": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 5,
+      "description": "Admission, shedding, and draining rules keyed by priority tier (0 = highest critical infra, 4 = lowest opportunistic).",
+      "items": {
+        "$ref": "#/$defs/priority_tier_spec"
+      }
+    },
+    "integrations": {
+      "$ref": "#/$defs/integrations_config"
+    },
+    "chaos_profile": {
+      "$ref": "#/$defs/chaos_profile_config"
+    }
+  },
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{2,63}$",
+      "description": "Lowercase slug identifier (3-64 chars)."
+    },
+    "secret_ref": {
+      "type": "string",
+      "pattern": "^(env|file|vault|k8s-secret)://[A-Za-z0-9._/:@-]{1,256}$",
+      "description": "Indirect reference to a credential; plaintext secrets are forbidden by schema."
+    },
+    "endpoint_ref": {
+      "type": "string",
+      "pattern": "^(https?|grpcs?|nut|snmp|redfish|ipmi|modbus|unix|mock)://[A-Za-z0-9._:/\\-\\[\\]]{1,256}$",
+      "description": "Collector or webhook endpoint URI using DNS/RFC 5737 placeholders (no embedded userinfo or credentials)."
+    },
+    "grid_state": {
+      "type": "string",
+      "enum": ["OK", "WARN", "SHED", "CRITICAL", "FAIL_CLOSED_UNKNOWN"]
+    },
+    "defaults_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "nominal_voltage_v",
+        "nominal_frequency_hz",
+        "continuous_load_factor",
+        "freshness",
+        "state_machine",
+        "stagger",
+        "calibration",
+        "fail_closed_mode"
+      ],
+      "properties": {
+        "nominal_voltage_v": {
+          "type": "number",
+          "minimum": 90.0,
+          "maximum": 600.0
+        },
+        "nominal_frequency_hz": {
+          "type": "number",
+          "enum": [50.0, 60.0]
+        },
+        "continuous_load_factor": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 1.0,
+          "description": "NEC 210.20(A) continuous load derating factor (0.80 for standard North American 15A/20A branch circuits)."
+        },
+        "fail_closed_mode": {
+          "type": "string",
+          "enum": ["shed_non_critical", "freeze_admissions", "critical_drain"],
+          "description": "Action taken when circuit telemetry enters FAIL_CLOSED_UNKNOWN (UNKNOWN is never permission)."
+        },
+        "shadow_mode": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, decisions and leases are computed and logged without blocking or draining workloads."
+        },
+        "freshness": {
+          "$ref": "#/$defs/freshness_config"
+        },
+        "state_machine": {
+          "$ref": "#/$defs/state_machine_config"
+        },
+        "stagger": {
+          "$ref": "#/$defs/stagger_config"
+        },
+        "calibration": {
+          "$ref": "#/$defs/calibration_config"
+        }
+      }
+    },
+    "freshness_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_stale_s",
+        "max_future_skew_s",
+        "stale_event_window_s",
+        "stale_event_threshold",
+        "frozen_gauge_window_s",
+        "frozen_gauge_delta_w"
+      ],
+      "properties": {
+        "max_stale_s": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 300.0,
+          "description": "Maximum allowed age of a telemetry snapshot before fail-closed transition."
+        },
+        "max_future_skew_s": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 30.0,
+          "description": "Maximum tolerated forward clock skew between producer timestamp and controller clock."
+        },
+        "stale_event_window_s": {
+          "type": "number",
+          "minimum": 10.0,
+          "maximum": 3600.0,
+          "description": "Sliding window used to count NUT DATASTALE or collector timeout events."
+        },
+        "stale_event_threshold": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "Number of stale events within stale_event_window_s that degrades collector health to STALE_STORM."
+        },
+        "frozen_gauge_window_s": {
+          "type": "number",
+          "minimum": 10.0,
+          "maximum": 1800.0,
+          "description": "Window over which an unchanging upstream reading triggers zombie-sensor detection if downstream power diverges."
+        },
+        "frozen_gauge_delta_w": {
+          "type": "number",
+          "minimum": 10.0,
+          "maximum": 1000.0,
+          "description": "Downstream measured watt delta required to flag an upstream constant reading as frozen."
+        }
+      }
+    },
+    "state_machine_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enter_warn_dwell_s",
+        "enter_shed_dwell_s",
+        "enter_critical_dwell_s",
+        "exit_dwell_s",
+        "recovery_margin_pct",
+        "fast_trip_pct_of_trip_limit"
+      ],
+      "properties": {
+        "enter_warn_dwell_s": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 60.0
+        },
+        "enter_shed_dwell_s": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 60.0
+        },
+        "enter_critical_dwell_s": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 15.0
+        },
+        "exit_dwell_s": {
+          "type": "number",
+          "minimum": 10.0,
+          "maximum": 1800.0,
+          "description": "Asymmetric slow-recovery dwell time before relaxing state toward OK."
+        },
+        "recovery_margin_pct": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 25.0,
+          "description": "Hysteresis gap below an enter threshold required to exit a higher severity state."
+        },
+        "fast_trip_pct_of_trip_limit": {
+          "type": "number",
+          "minimum": 75.0,
+          "maximum": 99.0,
+          "description": "Instantaneous trip-limit fraction that bypasses enter dwell and triggers immediate CRITICAL protection."
+        },
+        "min_state_hold_s": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 600.0,
+          "default": 15.0
+        }
+      }
+    },
+    "stagger_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_concurrent_starts",
+        "inrush_window_s",
+        "min_start_spacing_s",
+        "jitter_max_s"
+      ],
+      "properties": {
+        "max_concurrent_starts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "inrush_window_s": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 180.0
+        },
+        "min_start_spacing_s": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 120.0
+        },
+        "jitter_max_s": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 60.0
+        },
+        "cold_boot_release_step_w": {
+          "type": "number",
+          "minimum": 50.0,
+          "maximum": 5000.0,
+          "default": 300.0
+        }
+      }
+    },
+    "calibration_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "ewma_fast_alpha",
+        "ewma_slow_alpha",
+        "ucb_z_score",
+        "prior_variance_w2",
+        "max_update_delta_w",
+        "min_identifiability_cond",
+        "reject_thermal_throttled"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "ewma_fast_alpha": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0
+        },
+        "ewma_slow_alpha": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "maximum": 0.5
+        },
+        "ucb_z_score": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 4.0,
+          "description": "Upper confidence bound multiplier applied to posterior sigma (e.g., 1.645 for ~p95 headroom)."
+        },
+        "prior_variance_w2": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 100000.0
+        },
+        "observation_noise_w2": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 10000.0,
+          "default": 25.0
+        },
+        "forgetting_factor": {
+          "type": "number",
+          "minimum": 0.9,
+          "maximum": 1.0,
+          "default": 0.995
+        },
+        "max_update_delta_w": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 1000.0,
+          "description": "Per-sample clamp protecting Bayesian/EWMA posteriors against transient spikes."
+        },
+        "min_identifiability_cond": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 100.0,
+          "description": "Upper bound on Gram-matrix condition number (or excitation threshold) before updating multi-tenant workload weights."
+        },
+        "reject_thermal_throttled": {
+          "type": "boolean",
+          "description": "Exclude observations taken during active thermal throttling or degraded clock states."
+        },
+        "drift_rollback_mae_w": {
+          "type": "number",
+          "minimum": 5.0,
+          "maximum": 500.0,
+          "default": 60.0
+        }
+      }
+    },
+    "efficiency_point": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["load_pct", "efficiency"],
+      "properties": {
+        "load_pct": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 100.0
+        },
+        "efficiency": {
+          "type": "number",
+          "exclusiveMinimum": 0.3,
+          "maximum": 1.0
+        }
+      }
+    },
+    "circuit_thresholds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["warn_pct", "shed_pct", "critical_pct"],
+      "properties": {
+        "warn_pct": {
+          "type": "number",
+          "minimum": 30.0,
+          "maximum": 95.0
+        },
+        "shed_pct": {
+          "type": "number",
+          "minimum": 40.0,
+          "maximum": 98.0
+        },
+        "critical_pct": {
+          "type": "number",
+          "minimum": 50.0,
+          "maximum": 100.0
+        },
+        "recovery_margin_pct": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 25.0
+        }
+      }
+    },
+    "circuit_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "phase",
+        "rated_amps",
+        "nominal_voltage_v",
+        "continuous_load_factor",
+        "voltage_bounds_v",
+        "thresholds_pct",
+        "unknown_member_policy",
+        "enabled"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "display_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "phase": {
+          "type": "string",
+          "enum": ["single_phase", "split_phase", "three_phase"]
+        },
+        "rated_amps": {
+          "type": "number",
+          "minimum": 5.0,
+          "maximum": 400.0
+        },
+        "nominal_voltage_v": {
+          "type": "number",
+          "minimum": 90.0,
+          "maximum": 600.0
+        },
+        "power_factor": {
+          "type": "number",
+          "minimum": 0.6,
+          "maximum": 1.0,
+          "default": 1.0
+        },
+        "continuous_load_factor": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 1.0
+        },
+        "ambient_derate_factor": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 1.0,
+          "default": 1.0,
+          "description": "Additional thermal derating for elevated panel/room ambient temperatures."
+        },
+        "voltage_bounds_v": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["min_plausible_v", "max_plausible_v", "brownout_derate_v"],
+          "properties": {
+            "min_plausible_v": {
+              "type": "number",
+              "minimum": 60.0,
+              "maximum": 550.0
+            },
+            "max_plausible_v": {
+              "type": "number",
+              "minimum": 100.0,
+              "maximum": 660.0
+            },
+            "brownout_derate_v": {
+              "type": "number",
+              "minimum": 80.0,
+              "maximum": 600.0,
+              "description": "Observed voltage below which immediate WARN/brownout protection engages."
+            }
+          }
+        },
+        "thresholds_pct": {
+          "$ref": "#/$defs/circuit_thresholds"
+        },
+        "breaker": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "thermal_curve": {
+              "type": "string",
+              "enum": ["standard_thermal_mag", "b_curve", "c_curve", "d_curve", "electronic"]
+            },
+            "instant_trip_factor": {
+              "type": "number",
+              "minimum": 1.0,
+              "maximum": 20.0
+            },
+            "continuous_limit_w_override": {
+              "type": ["number", "null"],
+              "minimum": 100.0,
+              "maximum": 200000.0
+            },
+            "derated_floor_w": {
+              "type": "number",
+              "minimum": 100.0,
+              "maximum": 200000.0
+            }
+          }
+        },
+        "shared_panel_group": {
+          "type": ["string", "null"],
+          "pattern": "^[a-z][a-z0-9_-]{2,63}$"
+        },
+        "cold_boot_budget_w": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 200000.0
+        },
+        "max_concurrent_starts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "inrush_window_s": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 180.0
+        },
+        "unmeasured_allowance_w": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 50000.0,
+          "default": 0.0,
+          "description": "Fixed safety reserve for unmonitored loads (switches, fans, lighting, auxiliary bricks) sharing the circuit."
+        },
+        "unknown_member_policy": {
+          "type": "string",
+          "enum": ["fail_closed_shed", "fail_closed_critical", "reserve_tdp"],
+          "description": "Behavior when one or more attributed members lack fresh telemetry."
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "collector_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol", "endpoint_ref", "poll_interval_s", "timeout_s", "max_stale_s"],
+      "properties": {
+        "protocol": {
+          "type": "string",
+          "enum": [
+            "nut",
+            "snmp",
+            "redfish",
+            "ipmi_dcmi",
+            "rapl",
+            "nvml",
+            "usb_hid_direct",
+            "modbus",
+            "mock"
+          ]
+        },
+        "endpoint_ref": {
+          "$ref": "#/$defs/endpoint_ref"
+        },
+        "target_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Device or UPS identifier within the collector (e.g., NUT upsname)."
+        },
+        "secret_ref": {
+          "$ref": "#/$defs/secret_ref"
+        },
+        "poll_interval_s": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 300.0
+        },
+        "timeout_s": {
+          "type": "number",
+          "minimum": 0.2,
+          "maximum": 60.0
+        },
+        "max_stale_s": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 600.0
+        },
+        "stale_event_threshold": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "frozen_gauge_delta_w": {
+          "type": "number",
+          "minimum": 10.0,
+          "maximum": 1000.0
+        },
+        "frozen_gauge_window_s": {
+          "type": "number",
+          "minimum": 10.0,
+          "maximum": 1800.0
+        },
+        "tls_verify": {
+          "type": "boolean",
+          "default": true
+        },
+        "known_quirks": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "usb_hid_stale_poll",
+              "missing_realpower_watts",
+              "integer_load_pct_quantized",
+              "redfish_legacy_power_schema",
+              "rapl_no_psys_domain",
+              "voltage_unreported_on_battery"
+            ]
+          }
+        }
+      }
+    },
+    "ups_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "circuit_id",
+        "role",
+        "topology_mode",
+        "rated_va",
+        "nominal_watts",
+        "collector",
+        "battery_policy"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "circuit_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "parent_ups_id": {
+          "type": ["string", "null"],
+          "pattern": "^[a-z][a-z0-9_-]{2,63}$",
+          "description": "Nullable parent UPS ID for cascaded topologies."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["primary", "redundant_a", "redundant_b", "downstream_strip", "workstation"]
+        },
+        "topology_mode": {
+          "type": "string",
+          "enum": ["standalone", "redundant_ab", "cascaded"]
+        },
+        "rated_va": {
+          "type": "number",
+          "minimum": 100.0,
+          "maximum": 100000.0
+        },
+        "nominal_watts": {
+          "type": ["number", "null"],
+          "minimum": 50.0,
+          "maximum": 100000.0,
+          "description": "Rated active output power in watts; null triggers explicit partial-observability fallback when realpower is absent."
+        },
+        "power_factor": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 1.0,
+          "default": 0.9
+        },
+        "passthrough_efficiency": {
+          "type": "number",
+          "exclusiveMinimum": 0.5,
+          "maximum": 1.0,
+          "default": 0.96
+        },
+        "efficiency_curve": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "$ref": "#/$defs/efficiency_point"
+          }
+        },
+        "collector": {
+          "$ref": "#/$defs/collector_spec"
+        },
+        "battery_policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "on_battery_state",
+            "low_battery_pct",
+            "critical_battery_pct",
+            "shed_runtime_s",
+            "critical_runtime_s",
+            "recharge_restore_pct",
+            "recharge_hold_s"
+          ],
+          "properties": {
+            "on_battery_state": {
+              "type": "string",
+              "enum": ["WARN", "SHED", "CRITICAL"]
+            },
+            "low_battery_pct": {
+              "type": "number",
+              "minimum": 5.0,
+              "maximum": 90.0
+            },
+            "critical_battery_pct": {
+              "type": "number",
+              "minimum": 1.0,
+              "maximum": 80.0
+            },
+            "min_runtime_s_for_normal": {
+              "type": "number",
+              "minimum": 60.0,
+              "maximum": 86400.0
+            },
+            "shed_runtime_s": {
+              "type": "number",
+              "minimum": 30.0,
+              "maximum": 14400.0
+            },
+            "critical_runtime_s": {
+              "type": "number",
+              "minimum": 10.0,
+              "maximum": 7200.0
+            },
+            "recharge_restore_pct": {
+              "type": "number",
+              "minimum": 20.0,
+              "maximum": 100.0
+            },
+            "recharge_hold_s": {
+              "type": "number",
+              "minimum": 0.0,
+              "maximum": 7200.0
+            }
+          }
+        }
+      }
+    },
+    "pdu_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "circuit_id", "outlet_count", "collector", "supports_switching"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "circuit_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "parent_ups_id": {
+          "type": ["string", "null"],
+          "pattern": "^[a-z][a-z0-9_-]{2,63}$"
+        },
+        "outlet_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "rated_amps": {
+          "type": "number",
+          "minimum": 5.0,
+          "maximum": 100.0
+        },
+        "supports_switching": {
+          "type": "boolean"
+        },
+        "collector": {
+          "$ref": "#/$defs/collector_spec"
+        }
+      }
+    },
+    "circuit_feed_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["circuit_id", "feed_share"],
+      "properties": {
+        "circuit_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "ups_id": {
+          "type": ["string", "null"],
+          "pattern": "^[a-z][a-z0-9_-]{2,63}$"
+        },
+        "pdu_id": {
+          "type": ["string", "null"],
+          "pattern": "^[a-z][a-z0-9_-]{2,63}$"
+        },
+        "outlet_id": {
+          "type": ["string", "null"],
+          "maxLength": 32
+        },
+        "feed_share": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0,
+          "description": "Nominal steady-state share of node load on this feed; failover accounting must reserve 1.0 on surviving feed in N+1/2N."
+        },
+        "failover_group": {
+          "type": ["string", "null"],
+          "pattern": "^[a-z][a-z0-9_-]{2,63}$"
+        }
+      }
+    },
+    "node_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "node_class",
+        "circuit_feeds",
+        "psu",
+        "power_domains",
+        "thermal_profile",
+        "tdp_fallback_w",
+        "cold_boot_peak_w",
+        "cold_boot_duration_s",
+        "boot_priority_tier"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "node_class": {
+          "type": "string",
+          "enum": [
+            "gpu_passive_server",
+            "gpu_active_workstation",
+            "hybrid_soc_mini",
+            "cpu_rack_server",
+            "storage_appliance",
+            "network_appliance",
+            "custom"
+          ]
+        },
+        "circuit_feeds": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/circuit_feed_ref"
+          }
+        },
+        "psu": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["rated_watts", "count", "redundancy", "idle_board_overhead_w"],
+          "properties": {
+            "rated_watts": {
+              "type": "number",
+              "minimum": 20.0,
+              "maximum": 10000.0
+            },
+            "count": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 8
+            },
+            "redundancy": {
+              "type": "string",
+              "enum": ["none", "n_plus_1", "2n"]
+            },
+            "idle_board_overhead_w": {
+              "type": "number",
+              "minimum": 0.0,
+              "maximum": 500.0,
+              "description": "Unmetered baseboard, NIC, fan, and storage overhead added when converting silicon RAPL telemetry to wall watts."
+            },
+            "efficiency_curve": {
+              "type": "array",
+              "minItems": 2,
+              "items": {
+                "$ref": "#/$defs/efficiency_point"
+              }
+            }
+          }
+        },
+        "power_domains": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "rapl_pkg_available",
+            "rapl_psys_available",
+            "gpu_nvml_count",
+            "igpu_available",
+            "npu_available",
+            "ipmi_dcmi",
+            "redfish_power_subsystem"
+          ],
+          "properties": {
+            "rapl_pkg_available": {
+              "type": "boolean"
+            },
+            "rapl_psys_available": {
+              "type": "boolean"
+            },
+            "gpu_nvml_count": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 16
+            },
+            "igpu_available": {
+              "type": "boolean"
+            },
+            "npu_available": {
+              "type": "boolean"
+            },
+            "ipmi_dcmi": {
+              "type": "boolean"
+            },
+            "redfish_power_subsystem": {
+              "type": "boolean"
+            },
+            "package_tdp_cap_w": {
+              "type": "number",
+              "minimum": 5.0,
+              "maximum": 1500.0
+            }
+          }
+        },
+        "thermal_profile": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "cooling",
+            "warn_temp_c",
+            "throttle_onset_c",
+            "critical_temp_c",
+            "fan_surge_watts",
+            "fan_surge_duration_s"
+          ],
+          "properties": {
+            "cooling": {
+              "type": "string",
+              "enum": ["active", "passive_chassis", "liquid"]
+            },
+            "warn_temp_c": {
+              "type": "number",
+              "minimum": 30.0,
+              "maximum": 110.0
+            },
+            "throttle_onset_c": {
+              "type": "number",
+              "minimum": 40.0,
+              "maximum": 115.0
+            },
+            "critical_temp_c": {
+              "type": "number",
+              "minimum": 50.0,
+              "maximum": 120.0
+            },
+            "fan_surge_watts": {
+              "type": "number",
+              "minimum": 0.0,
+              "maximum": 1000.0
+            },
+            "fan_surge_duration_s": {
+              "type": "number",
+              "minimum": 0.0,
+              "maximum": 600.0
+            },
+            "coupled_chassis_group": {
+              "type": ["string", "null"],
+              "pattern": "^[a-z][a-z0-9_-]{2,63}$"
+            }
+          }
+        },
+        "idle_baseline_w": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 5000.0
+        },
+        "tdp_fallback_w": {
+          "type": "number",
+          "minimum": 10.0,
+          "maximum": 15000.0,
+          "description": "Conservative wall-watt estimate applied if node telemetry drops out under reserve_tdp policy."
+        },
+        "cold_boot_peak_w": {
+          "type": "number",
+          "minimum": 10.0,
+          "maximum": 20000.0
+        },
+        "cold_boot_duration_s": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 600.0
+        },
+        "boot_priority_tier": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4
+        },
+        "collectors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/collector_spec"
+          }
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._:-]{0,62}$"
+          }
+        }
+      }
+    },
+    "workload_class_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "device_kind",
+        "priority_tier",
+        "base_delta_w",
+        "peak_inrush_w",
+        "inrush_duration_s",
+        "preemptible",
+        "graceful_drain_timeout_s",
+        "checkpoint_supported",
+        "lease_ttl_s",
+        "requires_ups_online",
+        "allow_on_battery",
+        "allow_partial_coverage"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "device_kind": {
+          "type": "string",
+          "enum": [
+            "gpu_prefill",
+            "gpu_decode",
+            "gpu_training",
+            "cpu_avx2",
+            "cpu_avx512",
+            "cpu_general",
+            "igpu_vulkan",
+            "npu",
+            "hybrid_triad",
+            "storage_io",
+            "network_rdma",
+            "host_codec",
+            "custom"
+          ]
+        },
+        "priority_tier": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4
+        },
+        "base_delta_w": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 10000.0,
+          "description": "Prior incremental wall-watt draw above node idle baseline."
+        },
+        "peak_inrush_w": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 15000.0,
+          "description": "Short-duration startup spike reserved during inrush_duration_s."
+        },
+        "inrush_duration_s": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 300.0
+        },
+        "shared_package_group": {
+          "type": ["string", "null"],
+          "pattern": "^[a-z][a-z0-9_-]{2,63}$",
+          "description": "Shared SoC TDP envelope identifier for sub-linear power superposition (e.g., co-scheduled CPU + iGPU + NPU)."
+        },
+        "superposition_factor": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0,
+          "default": 1.0,
+          "description": "Incremental overlap damping factor applied when sharing a package envelope with active co-scheduled workloads."
+        },
+        "min_headroom_w": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 5000.0,
+          "default": 0.0
+        },
+        "max_power_envelope_w": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 20000.0
+        },
+        "preemptible": {
+          "type": "boolean"
+        },
+        "graceful_drain_timeout_s": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1800.0
+        },
+        "checkpoint_supported": {
+          "type": "boolean"
+        },
+        "thermal_weight": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 5.0,
+          "default": 1.0
+        },
+        "estimated_duration_class": {
+          "type": "string",
+          "enum": ["burst_lt_10s", "short_lt_2m", "medium_lt_30m", "long_gte_30m", "daemon"]
+        },
+        "lease_ttl_s": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 3600
+        },
+        "requires_ups_online": {
+          "type": "boolean"
+        },
+        "allow_on_battery": {
+          "type": "boolean"
+        },
+        "allow_partial_coverage": {
+          "type": "boolean"
+        }
+      }
+    },
+    "priority_tier_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tier",
+        "name",
+        "admit_in_states",
+        "shed_in_states",
+        "drain_order",
+        "hard_kill_after_s"
+      ],
+      "properties": {
+        "tier": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "admit_in_states": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/grid_state"
+          },
+          "uniqueItems": true
+        },
+        "shed_in_states": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/grid_state"
+          },
+          "uniqueItems": true
+        },
+        "drain_order": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Higher values are drained first during shedding."
+        },
+        "hard_kill_after_s": {
+          "type": ["number", "null"],
+          "minimum": 0.0,
+          "maximum": 3600.0,
+          "description": "Null forbids hard kill (reserved for P0 safety-critical control/storage services)."
+        },
+        "reserve_pct_of_continuous": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 50.0,
+          "default": 0.0
+        }
+      }
+    },
+    "integrations_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "prometheus": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "listen_addr", "metrics_path"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "listen_addr": { "type": "string", "minLength": 3, "maxLength": 128 },
+            "metrics_path": { "type": "string", "pattern": "^/[a-zA-Z0-9._/-]*$" },
+            "max_label_cardinality": { "type": "integer", "minimum": 100, "maximum": 100000 }
+          }
+        },
+        "alertmanager": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "endpoint_ref"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "endpoint_ref": { "$ref": "#/$defs/endpoint_ref" },
+            "secret_ref": { "$ref": "#/$defs/secret_ref" }
+          }
+        },
+        "nut_notify": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "socket_path"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "socket_path": { "type": "string", "pattern": "^/run/[a-zA-Z0-9._/-]+$" },
+            "debounce_s": { "type": "number", "minimum": 0.1, "maximum": 60.0 }
+          }
+        },
+        "kubernetes_webhook": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "failure_policy_non_critical", "failure_policy_p0"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "endpoint_ref": { "$ref": "#/$defs/endpoint_ref" },
+            "failure_policy_non_critical": { "type": "string", "enum": ["Fail"] },
+            "failure_policy_p0": { "type": "string", "enum": ["Ignore", "Fail"] },
+            "timeout_s": { "type": "number", "minimum": 0.5, "maximum": 10.0 }
+          }
+        },
+        "systemd_broker": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "control_socket"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "control_socket": { "type": "string", "pattern": "^/run/[a-zA-Z0-9._/-]+$" },
+            "cgroup_slice_prefix": { "type": "string", "pattern": "^[a-zA-Z0-9._-]+$" }
+          }
+        },
+        "relay_hook": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "mode"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "mode": { "type": "string", "enum": ["disabled", "advisory", "enforced"] },
+            "endpoint_ref": { "$ref": "#/$defs/endpoint_ref" },
+            "cost_weight_j_per_tok": { "type": "number", "minimum": 0.0, "maximum": 10.0 }
+          }
+        }
+      }
+    },
+    "chaos_profile_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["allow_fault_injection", "shadow_mode_only", "max_sim_duration_s"],
+      "properties": {
+        "allow_fault_injection": {
+          "type": "boolean"
+        },
+        "shadow_mode_only": {
+          "type": "boolean",
+          "const": true,
+          "description": "Fault injection is restricted to shadow/dry-run mode to prevent live breaker trips."
+        },
+        "max_sim_duration_s": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 86400
+        },
+        "scenarios": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "stale_ups_reading",
+              "nut_datastale_storm",
+              "frozen_gauge_zombie",
+              "brownout_voltage_sag",
+              "cold_boot_fan_surge",
+              "dual_psu_feed_loss",
+              "sensor_disconnect_fallback",
+              "breaker_margin_monte_carlo",
+              "controller_restart_lease_recovery",
+              "clock_skew_jump"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

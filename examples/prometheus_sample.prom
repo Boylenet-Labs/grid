@@ -1,0 +1,13 @@
+# HELP boylenet_grid_ups_power_watts UPS active output power in watts.
+# TYPE boylenet_grid_ups_power_watts gauge
+boylenet_grid_ups_power_watts{ups="ups_primary_1500va",circuit="circuit_a_15a"} 242.5 1766260800000
+boylenet_grid_ups_input_voltage_volts{ups="ups_primary_1500va",circuit="circuit_a_15a"} 120.1 1766260800000
+boylenet_grid_ups_battery_charge_ratio{ups="ups_primary_1500va",circuit="circuit_a_15a"} 1.0 1766260800000
+boylenet_grid_ups_battery_runtime_seconds{ups="ups_primary_1500va",circuit="circuit_a_15a"} 2160 1766260800000
+boylenet_grid_ups_on_battery{ups="ups_primary_1500va",circuit="circuit_a_15a"} 0 1766260800000
+# HELP boylenet_grid_node_power_watts Node power separated by provenance.
+# TYPE boylenet_grid_node_power_watts gauge
+boylenet_grid_node_power_watts{node="node_arl_1",circuit="circuit_a_15a",provenance="rapl_psys_w"} 32.4 1766260800000
+boylenet_grid_node_power_watts{node="node_arl_1",circuit="circuit_a_15a",provenance="rapl_pkg_w"} 10.9 1766260800000
+boylenet_grid_node_temperature_celsius{node="node_gpu_a",sensor="gpu0"} 78.5 1766260800000
+boylenet_grid_node_clock_ratio{node="node_gpu_a",device="gpu0"} 0.87 1766260800000

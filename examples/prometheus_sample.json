@@ -1,0 +1,41 @@
+{
+  "status": "success",
+  "data": {
+    "resultType": "vector",
+    "result": [
+      {
+        "metric": {
+          "__name__": "boylenet_grid_ups_power_watts",
+          "ups": "ups_secondary_1500va",
+          "circuit": "circuit_b_20a"
+        },
+        "value": [1766260800.0, "495.0"]
+      },
+      {
+        "metric": {
+          "__name__": "boylenet_grid_ups_input_voltage_volts",
+          "ups": "ups_secondary_1500va",
+          "circuit": "circuit_b_20a"
+        },
+        "value": [1766260800.0, "119.5"]
+      },
+      {
+        "metric": {
+          "__name__": "boylenet_grid_ups_on_battery",
+          "ups": "ups_secondary_1500va",
+          "circuit": "circuit_b_20a"
+        },
+        "value": [1766260800.0, "0"]
+      },
+      {
+        "metric": {
+          "__name__": "boylenet_grid_node_power_watts",
+          "node": "node_gpu_a",
+          "circuit": "circuit_b_20a",
+          "provenance": "nvml_board_w"
+        },
+        "value": [1766260800.0, "68.5"]
+      }
+    ]
+  }
+}

@@ -1,0 +1,77 @@
+{
+  "generated_epoch": 1766260800.0,
+  "ups": {
+    "ups_primary_1500va": {
+      "timestamp_epoch": 1766260799.0,
+      "status_flags": ["OL"],
+      "realpower_w": 185.0,
+      "load_pct": 21.0,
+      "input_voltage_v": 120.0,
+      "battery_charge_pct": 100.0,
+      "battery_runtime_s": 2400.0
+    },
+    "ups_secondary_1500va": {
+      "timestamp_epoch": 1766260799.0,
+      "status_flags": ["OB", "DISCHRG"],
+      "realpower_w": 665.0,
+      "load_pct": 74.0,
+      "input_voltage_v": 0.0,
+      "battery_charge_pct": 68.0,
+      "battery_runtime_s": 390.0
+    }
+  },
+  "nodes": {
+    "node_svc_1": {
+      "timestamp_epoch": 1766260799.0,
+      "redfish_psu_w": 72.0
+    },
+    "node_arl_1": {
+      "timestamp_epoch": 1766260799.0,
+      "rapl_psys_w": 32.4
+    },
+    "node_gpu_a": {
+      "timestamp_epoch": 1766260799.0,
+      "ipmi_dcmi_w": 360.0,
+      "temperature_c": 76.0,
+      "clock_ratio": 0.96
+    },
+    "node_build_1": {
+      "timestamp_epoch": 1766260799.0,
+      "rapl_pkg_w": 140.0,
+      "temperature_c": 71.0,
+      "clock_ratio": 1.0
+    }
+  },
+  "running_jobs": [
+    {
+      "job_id": "control_core_p0",
+      "node_id": "node_svc_1",
+      "workload_class": "infra_control_p0",
+      "priority_tier": 0,
+      "started_epoch": 1766257200.0,
+      "protected_reservation": true
+    },
+    {
+      "job_id": "bench_dual_t4_active",
+      "node_id": "node_gpu_a",
+      "workload_class": "dual_gpu_bench",
+      "priority_tier": 1,
+      "started_epoch": 1766260600.0,
+      "protected_reservation": true
+    },
+    {
+      "job_id": "compile_rust_batch",
+      "node_id": "node_build_1",
+      "workload_class": "rust_compile_heavy",
+      "priority_tier": 3,
+      "started_epoch": 1766260700.0
+    },
+    {
+      "job_id": "codec_bg_opportunistic",
+      "node_id": "node_build_1",
+      "workload_class": "kv_codec_batch",
+      "priority_tier": 4,
+      "started_epoch": 1766260750.0
+    }
+  ]
+}

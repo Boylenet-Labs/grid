@@ -1,0 +1,61 @@
+{
+  "generated_epoch": 1766260800.0,
+  "ups": {
+    "ups_primary_1500va": {
+      "timestamp_epoch": 1766260799.0,
+      "status_flags": ["OL"],
+      "realpower_w": 185.0,
+      "load_pct": 21.0,
+      "input_voltage_v": 120.2,
+      "battery_charge_pct": 100.0,
+      "battery_runtime_s": 2400.0
+    },
+    "ups_secondary_1500va": {
+      "timestamp_epoch": 1766260799.0,
+      "status_flags": ["OL"],
+      "realpower_w": 230.0,
+      "load_pct": 26.0,
+      "input_voltage_v": 119.8,
+      "battery_charge_pct": 100.0,
+      "battery_runtime_s": 2100.0
+    }
+  },
+  "nodes": {
+    "node_svc_1": {
+      "timestamp_epoch": 1766260799.0,
+      "redfish_psu_w": 72.0,
+      "temperature_c": 41.0,
+      "clock_ratio": 1.0
+    },
+    "node_arl_1": {
+      "timestamp_epoch": 1766260799.0,
+      "rapl_psys_w": 32.4,
+      "rapl_pkg_w": 10.9,
+      "temperature_c": 46.0,
+      "clock_ratio": 1.0
+    },
+    "node_gpu_a": {
+      "timestamp_epoch": 1766260799.0,
+      "ipmi_dcmi_w": 125.0,
+      "nvml_board_w": 22.0,
+      "temperature_c": 44.0,
+      "clock_ratio": 1.0
+    },
+    "node_build_1": {
+      "timestamp_epoch": 1766260799.0,
+      "rapl_pkg_w": 24.0,
+      "temperature_c": 39.0,
+      "clock_ratio": 1.0
+    }
+  },
+  "running_jobs": [
+    {
+      "job_id": "control_core_p0",
+      "node_id": "node_svc_1",
+      "workload_class": "infra_control_p0",
+      "priority_tier": 0,
+      "started_epoch": 1766257200.0,
+      "protected_reservation": true
+    }
+  ]
+}

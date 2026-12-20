@@ -1,0 +1,12 @@
+# Sanitized read-only NUT upsc fixture
+battery.charge: 100
+battery.runtime: 2160
+battery.type: PbAc
+driver.name: usbhid-ups
+driver.version: 2.8.6
+input.voltage: 120.1
+output.voltage: 120.0
+ups.load: 28
+ups.realpower: 242.5
+ups.realpower.nominal: 865
+ups.status: OL

@@ -1,0 +1,9 @@
+{
+  "job_id": "compile_rust_spike_01",
+  "node_id": "node_build_1",
+  "workload_class": "rust_compile_heavy",
+  "priority_tier": 3,
+  "owner": "ci-batch",
+  "count": 1,
+  "expected_duration_s": 90.0
+}

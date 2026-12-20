@@ -1,0 +1,102 @@
+{
+  "scenario_id": "dual_t4_bench_plus_rust_compile_spike",
+  "description": "Replays an active dual-GPU benchmark reservation on circuit_b_20a while a background spike pushes ups_secondary_1500va above 90% and a parallel Rust compile arrives. Boylenet Grid sheds P4 batch, preserves P0 and the active benchmark reservation, and blocks the compile until headroom returns.",
+  "start_epoch": 1766260800.0,
+  "duration_s": 180.0,
+  "step_s": 5.0,
+  "initial_telemetry": {
+    "generated_epoch": 1766260800.0,
+    "ups": {
+      "ups_primary_1500va": {
+        "status_flags": ["OL"],
+        "input_voltage_v": 120.2,
+        "battery_charge_pct": 100.0,
+        "battery_runtime_s": 2400.0
+      },
+      "ups_secondary_1500va": {
+        "status_flags": ["OL"],
+        "input_voltage_v": 119.8,
+        "battery_charge_pct": 100.0,
+        "battery_runtime_s": 2100.0
+      }
+    }
+  },
+  "initial_running_jobs": [
+    {
+      "job_id": "control_core_p0",
+      "node_id": "node_svc_1",
+      "workload_class": "infra_control_p0",
+      "priority_tier": 0,
+      "started_epoch": 1766257200.0,
+      "protected_reservation": true
+    },
+    {
+      "job_id": "bench_dual_t4_active",
+      "node_id": "node_gpu_a",
+      "workload_class": "dual_gpu_bench",
+      "priority_tier": 1,
+      "started_epoch": 1766260790.0,
+      "duration_s": 150.0,
+      "protected_reservation": true
+    },
+    {
+      "job_id": "codec_bg_opportunistic",
+      "node_id": "node_build_1",
+      "workload_class": "kv_codec_batch",
+      "priority_tier": 4,
+      "started_epoch": 1766260795.0,
+      "duration_s": 120.0
+    }
+  ],
+  "events": [
+    {
+      "t_s": 10.0,
+      "type": "job_submit",
+      "job": {
+        "job_id": "compile_rust_spike_01",
+        "node_id": "node_build_1",
+        "workload_class": "rust_compile_heavy",
+        "priority_tier": 3,
+        "owner": "ci-batch",
+        "expected_duration_s": 60.0
+      },
+      "max_retries": 0
+    },
+    {
+      "t_s": 20.0,
+      "type": "power_spike",
+      "ups_id": "ups_secondary_1500va",
+      "extra_w": 200.0
+    },
+    {
+      "t_s": 30.0,
+      "type": "job_submit",
+      "job": {
+        "job_id": "npu_embed_isolated_a",
+        "node_id": "node_arl_1",
+        "workload_class": "soc_npu_embed",
+        "priority_tier": 2,
+        "owner": "embed-worker",
+        "expected_duration_s": 60.0
+      }
+    },
+    {
+      "t_s": 90.0,
+      "type": "power_spike",
+      "ups_id": "ups_secondary_1500va",
+      "extra_w": 0.0
+    },
+    {
+      "t_s": 160.0,
+      "type": "job_submit",
+      "job": {
+        "job_id": "compile_rust_after_bench",
+        "node_id": "node_build_1",
+        "workload_class": "rust_compile_heavy",
+        "priority_tier": 3,
+        "owner": "ci-batch",
+        "expected_duration_s": 15.0
+      }
+    }
+  ]
+}

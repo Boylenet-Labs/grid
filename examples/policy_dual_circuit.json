@@ -1,0 +1,513 @@
+{
+  "schema_version": "1.0.0",
+  "policy_id": "boylenet_grid_dual_circuit_lab",
+  "metadata": {
+    "name": "Dual-Circuit Heterogeneous Reference Lab",
+    "description": "Sanitized reference policy with split 15A/20A branch circuits, two 1500VA UPS units, hybrid SoC node, dual-GPU server, and parallel compile node.",
+    "revision": 1,
+    "owner": "platform-power-ops",
+    "environment": "lab"
+  },
+  "defaults": {
+    "nominal_voltage_v": 120.0,
+    "nominal_frequency_hz": 60.0,
+    "continuous_load_factor": 0.80,
+    "fail_closed_mode": "shed_non_critical",
+    "shadow_mode": true,
+    "freshness": {
+      "max_stale_s": 30.0,
+      "max_future_skew_s": 5.0,
+      "stale_event_window_s": 300.0,
+      "stale_event_threshold": 10,
+      "frozen_gauge_window_s": 120.0,
+      "frozen_gauge_delta_w": 60.0
+    },
+    "state_machine": {
+      "enter_warn_dwell_s": 5.0,
+      "enter_shed_dwell_s": 3.0,
+      "enter_critical_dwell_s": 1.0,
+      "exit_dwell_s": 90.0,
+      "recovery_margin_pct": 8.0,
+      "fast_trip_pct_of_trip_limit": 95.0,
+      "min_state_hold_s": 15.0
+    },
+    "stagger": {
+      "max_concurrent_starts": 2,
+      "inrush_window_s": 10.0,
+      "min_start_spacing_s": 5.0,
+      "jitter_max_s": 4.0,
+      "cold_boot_release_step_w": 300.0
+    },
+    "calibration": {
+      "enabled": true,
+      "ewma_fast_alpha": 0.25,
+      "ewma_slow_alpha": 0.02,
+      "ucb_z_score": 1.645,
+      "prior_variance_w2": 900.0,
+      "observation_noise_w2": 25.0,
+      "forgetting_factor": 0.995,
+      "max_update_delta_w": 150.0,
+      "min_identifiability_cond": 12.0,
+      "reject_thermal_throttled": true,
+      "drift_rollback_mae_w": 60.0
+    }
+  },
+  "circuits": [
+    {
+      "id": "circuit_a_15a",
+      "display_name": "Branch A (15A / 120V)",
+      "phase": "single_phase",
+      "rated_amps": 15.0,
+      "nominal_voltage_v": 120.0,
+      "power_factor": 1.0,
+      "continuous_load_factor": 0.80,
+      "ambient_derate_factor": 1.0,
+      "voltage_bounds_v": {
+        "min_plausible_v": 85.0,
+        "max_plausible_v": 135.0,
+        "brownout_derate_v": 108.0
+      },
+      "thresholds_pct": {
+        "warn_pct": 75.0,
+        "shed_pct": 85.0,
+        "critical_pct": 92.0,
+        "recovery_margin_pct": 8.0
+      },
+      "shared_panel_group": "subpanel_lab_01",
+      "max_concurrent_starts": 1,
+      "inrush_window_s": 12.0,
+      "unmeasured_allowance_w": 40.0,
+      "unknown_member_policy": "fail_closed_shed",
+      "enabled": true
+    },
+    {
+      "id": "circuit_b_20a",
+      "display_name": "Branch B (20A / 120V)",
+      "phase": "single_phase",
+      "rated_amps": 20.0,
+      "nominal_voltage_v": 120.0,
+      "power_factor": 1.0,
+      "continuous_load_factor": 0.80,
+      "ambient_derate_factor": 1.0,
+      "voltage_bounds_v": {
+        "min_plausible_v": 85.0,
+        "max_plausible_v": 135.0,
+        "brownout_derate_v": 108.0
+      },
+      "thresholds_pct": {
+        "warn_pct": 75.0,
+        "shed_pct": 85.0,
+        "critical_pct": 92.0,
+        "recovery_margin_pct": 8.0
+      },
+      "shared_panel_group": "subpanel_lab_01",
+      "max_concurrent_starts": 2,
+      "inrush_window_s": 10.0,
+      "unmeasured_allowance_w": 50.0,
+      "unknown_member_policy": "fail_closed_shed",
+      "enabled": true
+    }
+  ],
+  "ups_units": [
+    {
+      "id": "ups_primary_1500va",
+      "circuit_id": "circuit_a_15a",
+      "parent_ups_id": null,
+      "role": "primary",
+      "topology_mode": "standalone",
+      "rated_va": 1500.0,
+      "nominal_watts": 865.0,
+      "power_factor": 0.90,
+      "passthrough_efficiency": 0.96,
+      "collector": {
+        "protocol": "nut",
+        "endpoint_ref": "nut://ups-collector-a.example:3493",
+        "target_name": "ups_primary_1500va",
+        "secret_ref": "env://GRID_NUT_RO_TOKEN_A",
+        "poll_interval_s": 2.0,
+        "timeout_s": 1.5,
+        "max_stale_s": 30.0,
+        "stale_event_threshold": 10,
+        "frozen_gauge_delta_w": 60.0,
+        "frozen_gauge_window_s": 120.0,
+        "known_quirks": ["integer_load_pct_quantized"]
+      },
+      "battery_policy": {
+        "on_battery_state": "SHED",
+        "low_battery_pct": 30.0,
+        "critical_battery_pct": 15.0,
+        "min_runtime_s_for_normal": 600.0,
+        "shed_runtime_s": 420.0,
+        "critical_runtime_s": 180.0,
+        "recharge_restore_pct": 60.0,
+        "recharge_hold_s": 180.0
+      }
+    },
+    {
+      "id": "ups_secondary_1500va",
+      "circuit_id": "circuit_b_20a",
+      "parent_ups_id": null,
+      "role": "primary",
+      "topology_mode": "standalone",
+      "rated_va": 1500.0,
+      "nominal_watts": 900.0,
+      "power_factor": 0.90,
+      "passthrough_efficiency": 0.96,
+      "collector": {
+        "protocol": "nut",
+        "endpoint_ref": "nut://ups-collector-b.example:3493",
+        "target_name": "ups_secondary_1500va",
+        "secret_ref": "env://GRID_NUT_RO_TOKEN_B",
+        "poll_interval_s": 2.0,
+        "timeout_s": 1.5,
+        "max_stale_s": 30.0,
+        "stale_event_threshold": 10,
+        "frozen_gauge_delta_w": 60.0,
+        "frozen_gauge_window_s": 120.0,
+        "known_quirks": ["usb_hid_stale_poll", "missing_realpower_watts"]
+      },
+      "battery_policy": {
+        "on_battery_state": "SHED",
+        "low_battery_pct": 30.0,
+        "critical_battery_pct": 15.0,
+        "min_runtime_s_for_normal": 600.0,
+        "shed_runtime_s": 420.0,
+        "critical_runtime_s": 180.0,
+        "recharge_restore_pct": 60.0,
+        "recharge_hold_s": 180.0
+      }
+    }
+  ],
+  "nodes": [
+    {
+      "id": "node_svc_1",
+      "node_class": "cpu_rack_server",
+      "circuit_feeds": [
+        {
+          "circuit_id": "circuit_a_15a",
+          "ups_id": "ups_primary_1500va",
+          "feed_share": 1.0
+        }
+      ],
+      "psu": {
+        "rated_watts": 350.0,
+        "count": 1,
+        "redundancy": "none",
+        "idle_board_overhead_w": 18.0
+      },
+      "power_domains": {
+        "rapl_pkg_available": true,
+        "rapl_psys_available": false,
+        "gpu_nvml_count": 0,
+        "igpu_available": false,
+        "npu_available": false,
+        "ipmi_dcmi": false,
+        "redfish_power_subsystem": false
+      },
+      "thermal_profile": {
+        "cooling": "active",
+        "warn_temp_c": 75.0,
+        "throttle_onset_c": 85.0,
+        "critical_temp_c": 95.0,
+        "fan_surge_watts": 15.0,
+        "fan_surge_duration_s": 20.0
+      },
+      "idle_baseline_w": 45.0,
+      "tdp_fallback_w": 150.0,
+      "cold_boot_peak_w": 140.0,
+      "cold_boot_duration_s": 20.0,
+      "boot_priority_tier": 0,
+      "tags": ["role:control"]
+    },
+    {
+      "id": "node_arl_1",
+      "node_class": "hybrid_soc_mini",
+      "circuit_feeds": [
+        {
+          "circuit_id": "circuit_a_15a",
+          "ups_id": "ups_primary_1500va",
+          "feed_share": 1.0
+        }
+      ],
+      "psu": {
+        "rated_watts": 150.0,
+        "count": 1,
+        "redundancy": "none",
+        "idle_board_overhead_w": 6.0,
+        "efficiency_curve": [
+          { "load_pct": 20.0, "efficiency": 0.84 },
+          { "load_pct": 50.0, "efficiency": 0.89 },
+          { "load_pct": 90.0, "efficiency": 0.87 }
+        ]
+      },
+      "power_domains": {
+        "rapl_pkg_available": true,
+        "rapl_psys_available": true,
+        "gpu_nvml_count": 0,
+        "igpu_available": true,
+        "npu_available": true,
+        "ipmi_dcmi": false,
+        "redfish_power_subsystem": false,
+        "package_tdp_cap_w": 125.0
+      },
+      "thermal_profile": {
+        "cooling": "active",
+        "warn_temp_c": 82.0,
+        "throttle_onset_c": 92.0,
+        "critical_temp_c": 100.0,
+        "fan_surge_watts": 12.0,
+        "fan_surge_duration_s": 20.0
+      },
+      "idle_baseline_w": 35.0,
+      "tdp_fallback_w": 165.0,
+      "cold_boot_peak_w": 145.0,
+      "cold_boot_duration_s": 25.0,
+      "boot_priority_tier": 1,
+      "tags": ["soc:hybrid", "accel:igpu-vulkan", "accel:npu"]
+    },
+    {
+      "id": "node_gpu_a",
+      "node_class": "gpu_passive_server",
+      "circuit_feeds": [
+        {
+          "circuit_id": "circuit_b_20a",
+          "ups_id": "ups_secondary_1500va",
+          "feed_share": 1.0
+        }
+      ],
+      "psu": {
+        "rated_watts": 750.0,
+        "count": 1,
+        "redundancy": "none",
+        "idle_board_overhead_w": 30.0
+      },
+      "power_domains": {
+        "rapl_pkg_available": true,
+        "rapl_psys_available": false,
+        "gpu_nvml_count": 2,
+        "igpu_available": false,
+        "npu_available": false,
+        "ipmi_dcmi": true,
+        "redfish_power_subsystem": true
+      },
+      "thermal_profile": {
+        "cooling": "passive_chassis",
+        "warn_temp_c": 74.0,
+        "throttle_onset_c": 80.0,
+        "critical_temp_c": 86.0,
+        "fan_surge_watts": 70.0,
+        "fan_surge_duration_s": 30.0
+      },
+      "idle_baseline_w": 120.0,
+      "tdp_fallback_w": 420.0,
+      "cold_boot_peak_w": 440.0,
+      "cold_boot_duration_s": 40.0,
+      "boot_priority_tier": 1,
+      "tags": ["gpu:dual-passive-70w"]
+    },
+    {
+      "id": "node_build_1",
+      "node_class": "gpu_active_workstation",
+      "circuit_feeds": [
+        {
+          "circuit_id": "circuit_b_20a",
+          "ups_id": "ups_secondary_1500va",
+          "feed_share": 1.0
+        }
+      ],
+      "psu": {
+        "rated_watts": 650.0,
+        "count": 1,
+        "redundancy": "none",
+        "idle_board_overhead_w": 22.0
+      },
+      "power_domains": {
+        "rapl_pkg_available": true,
+        "rapl_psys_available": false,
+        "gpu_nvml_count": 0,
+        "igpu_available": false,
+        "npu_available": false,
+        "ipmi_dcmi": false,
+        "redfish_power_subsystem": false
+      },
+      "thermal_profile": {
+        "cooling": "active",
+        "warn_temp_c": 75.0,
+        "throttle_onset_c": 85.0,
+        "critical_temp_c": 95.0,
+        "fan_surge_watts": 30.0,
+        "fan_surge_duration_s": 20.0
+      },
+      "idle_baseline_w": 85.0,
+      "tdp_fallback_w": 360.0,
+      "cold_boot_peak_w": 320.0,
+      "cold_boot_duration_s": 25.0,
+      "boot_priority_tier": 3,
+      "tags": ["role:compile-batch"]
+    }
+  ],
+  "workload_classes": [
+    {
+      "id": "infra_control_p0",
+      "description": "Critical control-plane and storage quorum services",
+      "device_kind": "cpu_general",
+      "priority_tier": 0,
+      "base_delta_w": 25.0,
+      "peak_inrush_w": 30.0,
+      "inrush_duration_s": 2.0,
+      "preemptible": false,
+      "graceful_drain_timeout_s": 0.0,
+      "checkpoint_supported": false,
+      "lease_ttl_s": 3600,
+      "requires_ups_online": false,
+      "allow_on_battery": true,
+      "allow_partial_coverage": true
+    },
+    {
+      "id": "dual_gpu_bench",
+      "description": "Dual passive GPU inference benchmark reservation",
+      "device_kind": "gpu_prefill",
+      "priority_tier": 1,
+      "base_delta_w": 240.0,
+      "peak_inrush_w": 270.0,
+      "inrush_duration_s": 5.0,
+      "preemptible": false,
+      "graceful_drain_timeout_s": 90.0,
+      "checkpoint_supported": false,
+      "thermal_weight": 2.0,
+      "estimated_duration_class": "medium_lt_30m",
+      "lease_ttl_s": 600,
+      "requires_ups_online": true,
+      "allow_on_battery": false,
+      "allow_partial_coverage": false
+    },
+    {
+      "id": "soc_npu_embed",
+      "description": "Low-power NPU embedding worker sharing SoC package",
+      "device_kind": "npu",
+      "priority_tier": 2,
+      "base_delta_w": 15.0,
+      "peak_inrush_w": 20.0,
+      "inrush_duration_s": 2.0,
+      "shared_package_group": "hybrid_soc_pkg",
+      "superposition_factor": 0.35,
+      "preemptible": true,
+      "graceful_drain_timeout_s": 20.0,
+      "checkpoint_supported": false,
+      "lease_ttl_s": 180,
+      "requires_ups_online": false,
+      "allow_on_battery": true,
+      "allow_partial_coverage": false
+    },
+    {
+      "id": "soc_cpu_infer",
+      "description": "CPU inference sharing SoC package envelope",
+      "device_kind": "cpu_avx2",
+      "priority_tier": 3,
+      "base_delta_w": 55.0,
+      "peak_inrush_w": 75.0,
+      "inrush_duration_s": 5.0,
+      "shared_package_group": "hybrid_soc_pkg",
+      "superposition_factor": 0.55,
+      "preemptible": true,
+      "graceful_drain_timeout_s": 30.0,
+      "checkpoint_supported": false,
+      "lease_ttl_s": 300,
+      "requires_ups_online": true,
+      "allow_on_battery": false,
+      "allow_partial_coverage": false
+    },
+    {
+      "id": "rust_compile_heavy",
+      "description": "Heavy parallel Rust compilation spike",
+      "device_kind": "cpu_avx2",
+      "priority_tier": 3,
+      "base_delta_w": 260.0,
+      "peak_inrush_w": 310.0,
+      "inrush_duration_s": 6.0,
+      "preemptible": true,
+      "graceful_drain_timeout_s": 30.0,
+      "checkpoint_supported": false,
+      "estimated_duration_class": "short_lt_2m",
+      "lease_ttl_s": 300,
+      "requires_ups_online": true,
+      "allow_on_battery": false,
+      "allow_partial_coverage": false
+    },
+    {
+      "id": "kv_codec_batch",
+      "description": "Checkpointable CPU-bound KV/data codec batch stage",
+      "device_kind": "host_codec",
+      "priority_tier": 4,
+      "base_delta_w": 180.0,
+      "peak_inrush_w": 200.0,
+      "inrush_duration_s": 3.0,
+      "preemptible": true,
+      "graceful_drain_timeout_s": 15.0,
+      "checkpoint_supported": true,
+      "lease_ttl_s": 120,
+      "requires_ups_online": true,
+      "allow_on_battery": false,
+      "allow_partial_coverage": false
+    }
+  ],
+  "priority_tiers": [
+    {
+      "tier": 0,
+      "name": "critical_infra",
+      "admit_in_states": ["OK", "WARN", "SHED", "FAIL_CLOSED_UNKNOWN"],
+      "shed_in_states": [],
+      "drain_order": 0,
+      "hard_kill_after_s": null,
+      "reserve_pct_of_continuous": 15.0
+    },
+    {
+      "tier": 1,
+      "name": "interactive_sla",
+      "admit_in_states": ["OK", "WARN"],
+      "shed_in_states": ["CRITICAL"],
+      "drain_order": 25,
+      "hard_kill_after_s": 120.0,
+      "reserve_pct_of_continuous": 0.0
+    },
+    {
+      "tier": 2,
+      "name": "standard_serving_ci",
+      "admit_in_states": ["OK"],
+      "shed_in_states": ["SHED", "CRITICAL"],
+      "drain_order": 50,
+      "hard_kill_after_s": 60.0,
+      "reserve_pct_of_continuous": 0.0
+    },
+    {
+      "tier": 3,
+      "name": "batch_training",
+      "admit_in_states": ["OK"],
+      "shed_in_states": ["SHED", "CRITICAL", "FAIL_CLOSED_UNKNOWN"],
+      "drain_order": 75,
+      "hard_kill_after_s": 30.0,
+      "reserve_pct_of_continuous": 0.0
+    },
+    {
+      "tier": 4,
+      "name": "opportunistic",
+      "admit_in_states": ["OK"],
+      "shed_in_states": ["WARN", "SHED", "CRITICAL", "FAIL_CLOSED_UNKNOWN"],
+      "drain_order": 100,
+      "hard_kill_after_s": 15.0,
+      "reserve_pct_of_continuous": 0.0
+    }
+  ],
+  "chaos_profile": {
+    "allow_fault_injection": true,
+    "shadow_mode_only": true,
+    "max_sim_duration_s": 3600,
+    "scenarios": [
+      "stale_ups_reading",
+      "nut_datastale_storm",
+      "frozen_gauge_zombie",
+      "brownout_voltage_sag",
+      "dual_psu_feed_loss"
+    ]
+  }
+}

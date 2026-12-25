@@ -138,6 +138,8 @@ def parse_nut_upsc(
         clean_key = key.strip()
         if not clean_key:
             raise AdapterParseError(f"NUT line {line_no}: empty key")
+        if clean_key in kv:
+            raise AdapterParseError(f"NUT line {line_no}: duplicate key {clean_key!r}")
         kv[clean_key] = val.strip()
 
     if not kv:

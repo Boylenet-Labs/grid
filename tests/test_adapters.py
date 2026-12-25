@@ -15,6 +15,7 @@ from grid.adapters import (
     parse_prometheus_text,
     parse_prometheus_text_to_snapshot,
 )
+from grid.ecosystem import get_capability
 from grid.model import Provenance
 from grid.schema import SchemaValidationError
 
@@ -87,6 +88,73 @@ def test_prometheus_missing_provenance_and_min_timestamp() -> None:
 def test_parse_nut_upsc_rejects_invalid_inputs(bad_text: str) -> None:
     with pytest.raises(AdapterParseError):
         parse_nut_upsc(bad_text, ups_id="ups_a")
+
+
+@pytest.mark.parametrize(
+    ("dup_text", "expected_msg"),
+    [
+        (
+            "battery.charge: 100\nbattery.charge: 100\n",
+            "NUT line 2: duplicate key 'battery.charge'",
+        ),
+        (
+            "battery.charge: 100\nbattery.charge: 12\n",
+            "NUT line 2: duplicate key 'battery.charge'",
+        ),
+        (
+            "ups.status: OL\nups.status: OL\n",
+            "NUT line 2: duplicate key 'ups.status'",
+        ),
+        (
+            "ups.status: OL\nups.status: OB LB\n",
+            "NUT line 2: duplicate key 'ups.status'",
+        ),
+        (
+            "# header comment\nbattery.charge: 80\n\n  battery.charge : 80\n",
+            "NUT line 4: duplicate key 'battery.charge'",
+        ),
+    ],
+)
+def test_parse_nut_upsc_rejects_duplicate_keys(dup_text: str, expected_msg: str) -> None:
+    with pytest.raises(AdapterParseError) as exc_info:
+        parse_nut_upsc(dup_text, ups_id="ups_a")
+    assert str(exc_info.value) == expected_msg
+
+
+def test_parse_nut_upsc_unique_keys_with_comments_and_blanks() -> None:
+    raw = (
+        "# Offline NUT snapshot\n"
+        "\n"
+        "ups.status: OL\n"
+        "ups.realpower: 242.5\n"
+        "ups.realpower.nominal: 900.0\n"
+        "ups.load: 28.0\n"
+        "input.voltage: 120.1\n"
+        "output.voltage: 120.0\n"
+        "battery.charge: 100.0\n"
+        "battery.runtime: 2160.0\n"
+    )
+    sample = parse_nut_upsc(raw, ups_id="ups_unique", generated_epoch=1766260800.0)
+    assert sample.ups_id == "ups_unique"
+    assert sample.timestamp_epoch == pytest.approx(1766260800.0)
+    assert sample.status_flags == ("OL",)
+    assert sample.realpower_w == pytest.approx(242.5)
+    assert sample.nominal_watts_reported == pytest.approx(900.0)
+    assert sample.load_pct == pytest.approx(28.0)
+    assert sample.input_voltage_v == pytest.approx(120.1)
+    assert sample.output_voltage_v == pytest.approx(120.0)
+    assert sample.battery_charge_pct == pytest.approx(100.0)
+    assert sample.battery_runtime_s == pytest.approx(2160.0)
+    assert not sample.stale_flag
+    assert sample.error is None
+
+    cap = get_capability()
+    assert cap["execution_mode"] == "simulation_only"
+    assert cap["side_effects"] == {
+        "network_egress": False,
+        "live_hardware_mutation": False,
+        "subprocess_execution": False,
+    }
 
 
 def test_parse_prometheus_text_fixture_and_provenance() -> None:

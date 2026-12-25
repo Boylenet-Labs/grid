@@ -20,6 +20,8 @@ Offline, dry-run electrical-graph constraint solver and power-aware admission/sh
   - Fail-closed freshness guards: per-sample timestamps required (no inheritance of snapshot clock), age expiration against live `time.time()` (or explicit `--now-epoch`), forward clock skew, NUT `DATASTALE` / `ERROR` / `UNKNOWN` / windowed `STALE_STORM`, implausible-voltage monotonic derating, and `TelemetryHistory`-backed frozen-gauge detection (`detect_frozen_gauge`).
   - Shared-package sub-linear superposition (`shared_package_group`, `superposition_factor`) and dual-circuit isolation (jobs on Circuit A are never blocked by Circuit B unless dual-corded or sharing an explicit panel cap).
   - `plan_shedding(topology, live_telemetry, running_jobs, *, now_epoch=..., history=...)` computes a deterministic minimum-disruption priority-ordered shed plan (highest `drain_order`, lowest priority tier, checkpointable first, largest freed watts first, newest start first, lexical `job_id` tie-break) with separate measured/reserved ledgers (no double-credit on dual-corded victims) while strictly protecting `P0` services and `protected_reservation` jobs.
+- **Multi-UPS Rack Rebalancer (`grid/rebalancer.py`):**
+  - `plan_rebalance(circuits, ups_units, loads, ...)` proposes an ordered list of cord moves that keeps every UPS and branch circuit within limits when all loads burst to peak at once. See [Rack Rebalancing](#rack-rebalancing).
 - **Read-Only Telemetry Adapters (`grid/adapters.py`):**
   - Offline parsers for NUT `upsc` key-value output (including `DATASTALE` and `Error: Data stale`), Prometheus text exposition format, and Prometheus HTTP API vector JSON exports.
 - **Discrete-Event Trace Simulator (`grid/simulator.py`):**
@@ -51,9 +53,53 @@ python3 -m grid.cli simulate \
   --policy examples/policy_dual_circuit.json \
   --scenario examples/scenario_dual_t4_compile_spike.json \
   --json-out report.json
+
+# Plan UPS/circuit cord moves (add --json for the full before/after report)
+# Exit codes: 0=feasible, 2=infeasible, invalid input, or usage error.
+python3 -m grid.cli rebalance --topology examples/rack_rebalance_dual_circuit.json
 ```
 
-When installed into an environment (`pip install -e .`), the `grid` console entry point provides the same subcommands (`grid validate`, `grid admit`, `grid shed`, `grid simulate`).
+When installed into an environment (`pip install -e .`), the `grid` console entry point provides the same subcommands (`grid validate`, `grid admit`, `grid shed`, `grid simulate`, `grid rebalance`).
+
+## Rack Rebalancing
+
+A rack can look healthy on every UPS display and still overload a shared breaker. In the bundled example both 20 A UPS units are within rating, but together they peak at 2,090 W on a 1,920 W circuit:
+
+```text
+feasible: yes (optimal)
+moves: 1
+  1. host-dual-psu-a-cord-2: ups-b -> ups-c [live_redundant_psu]
+peak load, before -> after:
+  ups-a: 1040 -> 1040 W of 1080 W; surge runtime 474 -> 474 s
+  ups-b: 1050 -> 790 W of 1080 W; surge runtime 469 -> 651 s
+  ups-c: 320 -> 580 W of 1200 W; surge runtime 2397 -> 1210 s
+  circuit-15a: 320 -> 580 W of 1440 W
+  circuit-20a: 2090 -> 1830 W of 1920 W
+```
+
+A plan is feasible only if all of these hold with every load at peak:
+
+| Constraint | Limit |
+| --- | --- |
+| UPS output | `rated_watts * max_utilization` |
+| Battery runtime | `ref_runtime_sec * (ref_load_w / P) ** peukert_k >= min_runtime_sec + polling_lag_sec` |
+| Branch circuit | `breaker_amps * nec_continuous_factor * min(nominal, measured voltage)` |
+
+The `polling_lag_sec` term covers a burst that telemetry has not reported yet. Set it to `0` to check the bare runtime floor.
+
+Feasible plans are ranked by fewest redundant pairs sharing a UPS, then fewest moves, then fewest moves that need downtime, then lowest peak UPS and circuit utilization. Each move is labelled:
+
+- `live_redundant_psu`: the host stays up on its other cord.
+- `cold_drain`: the host must be drained and powered off.
+- `coordinated_ring_drain`: as above, after coordinating with the listed `ring_group` members.
+
+Moves are ordered so no step overloads its destination. If no such order exists, the step has `transient_safe: false` and a warning. Redundant cords share a UPS only when nothing else fits, and that also produces a warning.
+
+When no placement works, `feasible` is `false`, no moves are returned, and `bottlenecks` names the smallest set of limits (`circuit_ceiling`, `ups_rated_ceiling`, `battery_runtime_floor`) that would have to be relaxed. Very large racks can exhaust the search budget; `status` then reports `feasible_not_proven_optimal` or `undetermined` instead of claiming a proof.
+
+If the topology file has `captured_at_epoch`, readings older than `max_telemetry_age_sec` (default 120) are rejected. Without it, the file is treated as an undated planning document.
+
+**Not modeled:** UPS conversion losses and battery recharge draw (include them in `fixed_overhead_w`), power factor, inrush, and the lasting load shift if a UPS feeding one half of a redundant pair fails.
 
 ## Provenance Multipliers
 

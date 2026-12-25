@@ -1,0 +1,79 @@
+{
+  "topology_id": "synthetic-dual-circuit-rack",
+  "circuits": [
+    {"circuit_id": "circuit-20a", "breaker_amps": 20, "nominal_voltage_v": 120},
+    {"circuit_id": "circuit-15a", "breaker_amps": 15, "nominal_voltage_v": 120}
+  ],
+  "ups_units": [
+    {
+      "ups_id": "ups-a",
+      "circuit_id": "circuit-20a",
+      "rated_watts": 1350,
+      "ref_load_w": 675,
+      "ref_runtime_sec": 780,
+      "fixed_overhead_w": 40
+    },
+    {
+      "ups_id": "ups-b",
+      "circuit_id": "circuit-20a",
+      "rated_watts": 1350,
+      "ref_load_w": 675,
+      "ref_runtime_sec": 780,
+      "fixed_overhead_w": 40
+    },
+    {
+      "ups_id": "ups-c",
+      "circuit_id": "circuit-15a",
+      "rated_watts": 1500,
+      "ref_load_w": 750,
+      "ref_runtime_sec": 900,
+      "fixed_overhead_w": 20
+    }
+  ],
+  "loads": [
+    {
+      "load_id": "host-dual-psu-a-cord-1",
+      "current_ups_id": "ups-a",
+      "idle_watts": 140,
+      "peak_watts": 260,
+      "redundant_psu_pair_id": "host-dual-psu-a"
+    },
+    {
+      "load_id": "host-dual-psu-a-cord-2",
+      "current_ups_id": "ups-b",
+      "idle_watts": 140,
+      "peak_watts": 260,
+      "redundant_psu_pair_id": "host-dual-psu-a"
+    },
+    {"load_id": "node-01", "current_ups_id": "ups-a", "idle_watts": 120, "peak_watts": 380},
+    {
+      "load_id": "node-02",
+      "current_ups_id": "ups-a",
+      "idle_watts": 110,
+      "peak_watts": 360,
+      "ring_group": "mesh-a"
+    },
+    {"load_id": "node-03", "current_ups_id": "ups-b", "idle_watts": 130, "peak_watts": 390},
+    {
+      "load_id": "node-04",
+      "current_ups_id": "ups-b",
+      "idle_watts": 110,
+      "peak_watts": 360,
+      "ring_group": "mesh-a"
+    },
+    {
+      "load_id": "node-05",
+      "current_ups_id": "ups-c",
+      "idle_watts": 90,
+      "peak_watts": 240,
+      "ring_group": "mesh-a"
+    },
+    {
+      "load_id": "switch-01",
+      "current_ups_id": "ups-c",
+      "idle_watts": 45,
+      "peak_watts": 60,
+      "movable": false
+    }
+  ]
+}

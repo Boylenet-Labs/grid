@@ -42,6 +42,9 @@ dev = [
 [project.scripts]
 grid = "grid.cli:main"
 
+[project.entry-points."boylenet.ecosystem.v1"]
+boylenet-grid = "grid.ecosystem:get_capability"
+
 [tool.setuptools]
 include-package-data = false
 

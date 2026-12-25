@@ -11,6 +11,7 @@ from typing import Any
 
 from grid.adapters import AdapterParseError, load_telemetry_snapshot
 from grid.model import AdmissionVerdict, CandidateJob, GridValueError, RunningJob, require_finite
+from grid.rebalancer import RackTopology, RebalancePlan, plan_rebalance
 from grid.schema import (
     SchemaValidationError,
     dumps_strict_json,
@@ -144,6 +145,55 @@ def _cmd_simulate(args: argparse.Namespace) -> int:
     return EXIT_OK if report.breaker_trips == 0 else EXIT_FAIL
 
 
+def _render_rebalance_text(plan: RebalancePlan) -> str:
+    lines = [f"feasible: {'yes' if plan.feasible else 'no'} ({plan.status.value})"]
+    lines.append(f"moves: {len(plan.moves)}")
+    lines.extend(
+        f"  {move.step}. {move.load_id}: {move.from_ups_id} -> {move.to_ups_id} "
+        f"[{move.move_mode.value}]"
+        for move in plan.moves
+    )
+    lines.append("peak load, before -> after:")
+    lines.extend(
+        f"  {ups.ups_id}: {ups.before.peak_w:.0f} -> {ups.after.peak_w:.0f} W of "
+        f"{ups.usable_watts:.0f} W; surge runtime {ups.before.runtime_surge_sec:.0f} -> "
+        f"{ups.after.runtime_surge_sec:.0f} s"
+        for ups in plan.ups
+    )
+    lines.extend(
+        f"  {circuit.circuit_id}: {circuit.before.peak_w:.0f} -> {circuit.after.peak_w:.0f} W of "
+        f"{circuit.continuous_limit_w:.0f} W"
+        for circuit in plan.circuits
+    )
+    for item in plan.bottlenecks:
+        joint = "".join(f" + {kind.value}" for kind in item.joint_with)
+        lines.append(f"bottleneck: {item.constraint.value}{joint}")
+        lines.extend(
+            f"  {breach.entity_id}: {breach.observed:.1f} {breach.unit} against limit "
+            f"{breach.limit:.1f} {breach.unit}"
+            for breach in item.witnesses
+        )
+    lines.extend(f"warning: {text}" for text in plan.warnings)
+    return "\n".join(lines) + "\n"
+
+
+def _cmd_rebalance(args: argparse.Namespace) -> int:
+    topology = RackTopology.from_dict(load_strict_json_file(args.topology))
+    plan = plan_rebalance(
+        topology.circuits,
+        topology.ups_units,
+        topology.loads,
+        telemetry_age_sec=topology.telemetry_age_sec(_resolve_now_epoch(args.now_epoch)),
+        max_telemetry_age_sec=topology.max_telemetry_age_sec,
+    )
+    if args.json:
+        payload = {"topology_id": topology.topology_id, **plan.to_dict()}
+        sys.stdout.write(dumps_strict_json(payload))
+    else:
+        sys.stdout.write(_render_rebalance_text(plan))
+    return EXIT_OK if plan.feasible else EXIT_USAGE
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="grid",
@@ -201,6 +251,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sim.add_argument("--json-out", default=None, help="Write full simulation report JSON here.")
     p_sim.set_defaults(func=_cmd_simulate)
+
+    p_reb = sub.add_parser(
+        "rebalance",
+        help="Plan UPS/circuit cord moves offline (exit 0=feasible, 2=infeasible or error).",
+    )
+    p_reb.add_argument("--topology", required=True, help="Path to rack topology JSON file.")
+    p_reb.add_argument("--json", action="store_true", help="Write the full plan as JSON.")
+    p_reb.add_argument(
+        "--now-epoch",
+        "--now",
+        dest="now_epoch",
+        type=float,
+        default=None,
+        help="Override reference wall-clock Unix epoch (defaults to live time.time()).",
+    )
+    p_reb.set_defaults(func=_cmd_rebalance)
 
     return parser
 

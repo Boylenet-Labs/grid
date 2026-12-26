@@ -1,0 +1,271 @@
+{
+  "fleet_id": "synthetic-heterogeneous-rapl-fleet",
+  "circuits": [
+    {
+      "circuit_id": "circuit-15a",
+      "breaker_amps": 15,
+      "nominal_voltage_v": 120
+    },
+    {
+      "circuit_id": "circuit-20a",
+      "breaker_amps": 20,
+      "nominal_voltage_v": 120
+    }
+  ],
+  "ups_units": [
+    {
+      "ups_id": "ups-a",
+      "circuit_id": "circuit-15a",
+      "rated_watts": 1350,
+      "continuous_max_utilization": 0.80,
+      "surge_max_utilization": 0.90,
+      "fixed_overhead_w": 25
+    },
+    {
+      "ups_id": "ups-b",
+      "circuit_id": "circuit-20a",
+      "rated_watts": 1500,
+      "continuous_max_utilization": 0.80,
+      "surge_max_utilization": 0.90,
+      "fixed_overhead_w": 30
+    },
+    {
+      "ups_id": "ups-c",
+      "circuit_id": "circuit-20a",
+      "rated_watts": 1500,
+      "continuous_max_utilization": 0.80,
+      "surge_max_utilization": 0.90,
+      "fixed_overhead_w": 30
+    }
+  ],
+  "hosts": [
+    {
+      "host_id": "host-t35-01",
+      "ups_id": "ups-a",
+      "rated_tdp_w": 35,
+      "uncapped_pl1_w": 35,
+      "uncapped_pl2_w": 106,
+      "idle_wall_w": 18,
+      "psu_efficiency": 0.88,
+      "cooler_dissipation_w": 55,
+      "vf_exponent": 0.45,
+      "throughput_weight": 1.0
+    },
+    {
+      "host_id": "host-t35-02",
+      "ups_id": "ups-a",
+      "rated_tdp_w": 35,
+      "uncapped_pl1_w": 35,
+      "uncapped_pl2_w": 106,
+      "idle_wall_w": 18,
+      "psu_efficiency": 0.88,
+      "cooler_dissipation_w": 55,
+      "vf_exponent": 0.45,
+      "throughput_weight": 1.0
+    },
+    {
+      "host_id": "host-t35-03",
+      "ups_id": "ups-a",
+      "rated_tdp_w": 35,
+      "uncapped_pl1_w": 35,
+      "uncapped_pl2_w": 106,
+      "idle_wall_w": 18,
+      "psu_efficiency": 0.88,
+      "cooler_dissipation_w": 55,
+      "vf_exponent": 0.45,
+      "throughput_weight": 1.0
+    },
+    {
+      "host_id": "host-t35-04",
+      "ups_id": "ups-a",
+      "rated_tdp_w": 35,
+      "uncapped_pl1_w": 35,
+      "uncapped_pl2_w": 106,
+      "idle_wall_w": 18,
+      "psu_efficiency": 0.88,
+      "cooler_dissipation_w": 55,
+      "vf_exponent": 0.45,
+      "throughput_weight": 1.0
+    },
+    {
+      "host_id": "host-d65-01",
+      "ups_id": "ups-a",
+      "rated_tdp_w": 65,
+      "uncapped_pl1_w": 65,
+      "uncapped_pl2_w": 180,
+      "idle_wall_w": 32,
+      "psu_efficiency": 0.88,
+      "cooler_dissipation_w": 95,
+      "vf_exponent": 0.45,
+      "throughput_weight": 1.5
+    },
+    {
+      "host_id": "host-d65-02",
+      "ups_id": "ups-a",
+      "rated_tdp_w": 65,
+      "uncapped_pl1_w": 65,
+      "uncapped_pl2_w": 180,
+      "idle_wall_w": 32,
+      "psu_efficiency": 0.88,
+      "cooler_dissipation_w": 95,
+      "vf_exponent": 0.45,
+      "throughput_weight": 1.5
+    },
+    {
+      "host_id": "host-d65-03",
+      "ups_id": "ups-a",
+      "rated_tdp_w": 65,
+      "uncapped_pl1_w": 65,
+      "uncapped_pl2_w": 180,
+      "idle_wall_w": 32,
+      "psu_efficiency": 0.88,
+      "cooler_dissipation_w": 95,
+      "vf_exponent": 0.45,
+      "throughput_weight": 1.5
+    },
+    {
+      "host_id": "host-t35-05",
+      "ups_id": "ups-b",
+      "rated_tdp_w": 35,
+      "uncapped_pl1_w": 35,
+      "uncapped_pl2_w": 106,
+      "idle_wall_w": 18,
+      "psu_efficiency": 0.88,
+      "cooler_dissipation_w": 55,
+      "vf_exponent": 0.45,
+      "throughput_weight": 1.0
+    },
+    {
+      "host_id": "host-t35-06",
+      "ups_id": "ups-b",
+      "rated_tdp_w": 35,
+      "uncapped_pl1_w": 35,
+      "uncapped_pl2_w": 106,
+      "idle_wall_w": 18,
+      "psu_efficiency": 0.88,
+      "cooler_dissipation_w": 55,
+      "vf_exponent": 0.45,
+      "throughput_weight": 1.0
+    },
+    {
+      "host_id": "host-d65-04",
+      "ups_id": "ups-b",
+      "rated_tdp_w": 65,
+      "uncapped_pl1_w": 65,
+      "uncapped_pl2_w": 180,
+      "idle_wall_w": 32,
+      "psu_efficiency": 0.88,
+      "cooler_dissipation_w": 95,
+      "vf_exponent": 0.45,
+      "throughput_weight": 1.5
+    },
+    {
+      "host_id": "host-d65-05",
+      "ups_id": "ups-b",
+      "rated_tdp_w": 65,
+      "uncapped_pl1_w": 65,
+      "uncapped_pl2_w": 180,
+      "idle_wall_w": 32,
+      "psu_efficiency": 0.88,
+      "cooler_dissipation_w": 95,
+      "vf_exponent": 0.45,
+      "throughput_weight": 1.5
+    },
+    {
+      "host_id": "host-d65-06",
+      "ups_id": "ups-b",
+      "rated_tdp_w": 65,
+      "uncapped_pl1_w": 65,
+      "uncapped_pl2_w": 180,
+      "idle_wall_w": 32,
+      "psu_efficiency": 0.88,
+      "cooler_dissipation_w": 95,
+      "vf_exponent": 0.45,
+      "throughput_weight": 1.5
+    },
+    {
+      "host_id": "host-d65-07",
+      "ups_id": "ups-b",
+      "rated_tdp_w": 65,
+      "uncapped_pl1_w": 65,
+      "uncapped_pl2_w": 180,
+      "idle_wall_w": 32,
+      "psu_efficiency": 0.88,
+      "cooler_dissipation_w": 95,
+      "vf_exponent": 0.45,
+      "throughput_weight": 1.5
+    },
+    {
+      "host_id": "host-t35-07",
+      "ups_id": "ups-c",
+      "rated_tdp_w": 35,
+      "uncapped_pl1_w": 35,
+      "uncapped_pl2_w": 106,
+      "idle_wall_w": 18,
+      "psu_efficiency": 0.88,
+      "cooler_dissipation_w": 55,
+      "vf_exponent": 0.45,
+      "throughput_weight": 1.0
+    },
+    {
+      "host_id": "host-t35-08",
+      "ups_id": "ups-c",
+      "rated_tdp_w": 35,
+      "uncapped_pl1_w": 35,
+      "uncapped_pl2_w": 106,
+      "idle_wall_w": 18,
+      "psu_efficiency": 0.88,
+      "cooler_dissipation_w": 55,
+      "vf_exponent": 0.45,
+      "throughput_weight": 1.0
+    },
+    {
+      "host_id": "host-d65-08",
+      "ups_id": "ups-c",
+      "rated_tdp_w": 65,
+      "uncapped_pl1_w": 65,
+      "uncapped_pl2_w": 180,
+      "idle_wall_w": 32,
+      "psu_efficiency": 0.88,
+      "cooler_dissipation_w": 95,
+      "vf_exponent": 0.45,
+      "throughput_weight": 1.5
+    },
+    {
+      "host_id": "host-d65-09",
+      "ups_id": "ups-c",
+      "rated_tdp_w": 65,
+      "uncapped_pl1_w": 65,
+      "uncapped_pl2_w": 180,
+      "idle_wall_w": 32,
+      "psu_efficiency": 0.88,
+      "cooler_dissipation_w": 95,
+      "vf_exponent": 0.45,
+      "throughput_weight": 1.5
+    },
+    {
+      "host_id": "host-d65-10",
+      "ups_id": "ups-c",
+      "rated_tdp_w": 65,
+      "uncapped_pl1_w": 65,
+      "uncapped_pl2_w": 180,
+      "idle_wall_w": 32,
+      "psu_efficiency": 0.88,
+      "cooler_dissipation_w": 95,
+      "vf_exponent": 0.45,
+      "throughput_weight": 1.5
+    },
+    {
+      "host_id": "host-d65-11",
+      "ups_id": "ups-c",
+      "rated_tdp_w": 65,
+      "uncapped_pl1_w": 65,
+      "uncapped_pl2_w": 180,
+      "idle_wall_w": 32,
+      "psu_efficiency": 0.88,
+      "cooler_dissipation_w": 95,
+      "vf_exponent": 0.45,
+      "throughput_weight": 1.5
+    }
+  ]
+}

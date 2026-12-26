@@ -11,6 +11,14 @@ from typing import Any
 
 from grid.adapters import AdapterParseError, load_telemetry_snapshot
 from grid.model import AdmissionVerdict, CandidateJob, GridValueError, RunningJob, require_finite
+from grid.rapl_envelope import (
+    FleetEnvelopeAudit,
+    HeadroomStatus,
+    RaplEnvelopePlan,
+    RaplFleetSpec,
+    evaluate_fleet_rapl_envelope,
+    optimize_fleet_rapl_caps,
+)
 from grid.rebalancer import RackTopology, RebalancePlan, plan_rebalance
 from grid.schema import (
     SchemaValidationError,
@@ -194,6 +202,135 @@ def _cmd_rebalance(args: argparse.Namespace) -> int:
     return EXIT_OK if plan.feasible else EXIT_USAGE
 
 
+def _render_rapl_audit_text(fleet_id: str, audit: FleetEnvelopeAudit) -> str:
+    lines = [
+        f"fleet: {fleet_id}",
+        "mode: simulation_only (live_actuator_writes=0, live_clearance_granted=false)",
+        f"feasible: {'yes' if audit.feasible else 'no'}",
+        f"aggregate_effective_throughput: {audit.aggregate_effective_throughput:.3f}",
+    ]
+    lines.append("ups:")
+    for ups in audit.ups_units:
+        if (
+            ups.headroom_status == HeadroomStatus.UNKNOWN
+            or ups.steady_output_w is None
+            or ups.continuous_limit_w is None
+            or ups.surge_output_w is None
+            or ups.surge_limit_w is None
+        ):
+            lines.append(f"  {ups.ups_id}: headroom=UNKNOWN (uninstrumented)")
+        else:
+            lines.append(
+                f"  {ups.ups_id}: steady={ups.steady_output_w:.1f}/{ups.continuous_limit_w:.1f} W; "
+                f"surge={ups.surge_output_w:.1f}/{ups.surge_limit_w:.1f} W "
+                f"[{ups.headroom_status.value}]"
+            )
+    lines.append("circuits:")
+    for circuit in audit.circuits:
+        if (
+            circuit.headroom_status == HeadroomStatus.UNKNOWN
+            or circuit.steady_wall_w is None
+            or circuit.surge_wall_w is None
+        ):
+            lines.append(f"  {circuit.circuit_id}: headroom=UNKNOWN (uninstrumented UPS)")
+        else:
+            lines.append(
+                f"  {circuit.circuit_id}: steady={circuit.steady_wall_w:.1f} W, "
+                f"surge={circuit.surge_wall_w:.1f} W "
+                f"(NEC80={circuit.continuous_limit_w:.1f} W, trip={circuit.breaker_trip_w:.1f} W) "
+                f"[{circuit.headroom_status.value}]"
+            )
+    lines.extend(f"violation: [{v.kind.value}] {v.message}" for v in audit.violations)
+    lines.extend(f"warning: {text}" for text in audit.warnings)
+    return "\n".join(lines) + "\n"
+
+
+def _render_rapl_plan_text(fleet_id: str, plan: RaplEnvelopePlan) -> str:
+    comp = plan.comparison
+    lines = [
+        f"fleet: {fleet_id}",
+        "mode: simulation_only (live_actuator_writes=0, live_clearance_granted=false)",
+        f"feasible: {'yes' if plan.feasible else 'no'} ({plan.status.value})",
+        (
+            "simultaneous_hosts: "
+            f"uncapped_electrically_safe={comp.uncapped_electrically_safe_hosts}"
+            f"/{comp.total_hosts}, capped={comp.capped_simultaneous_hosts}/{comp.total_hosts}"
+        ),
+        (
+            "effective_throughput: "
+            f"uncapped_safe={comp.uncapped_electrically_safe_throughput:.3f}, "
+            f"capped={comp.capped_aggregate_effective_throughput:.3f} "
+            f"(delta={comp.throughput_gain_vs_uncapped_safe:+.3f})"
+        ),
+    ]
+    if plan.recommendations:
+        lines.append("recommended_caps:")
+        lines.extend(
+            f"  {rec.host_id}: PL1 {rec.uncapped_pl1_w:.1f} -> {rec.recommended_pl1_w:.1f} W, "
+            f"PL2 {rec.uncapped_pl2_w:.1f} -> {rec.recommended_pl2_w:.1f} W "
+            f"(perf={rec.perf_fraction * 100.0:.1f}%, "
+            f"wall={rec.steady_wall_w:.1f}/{rec.surge_wall_w:.1f} W)"
+            for rec in plan.recommendations
+        )
+    lines.append("ups (before -> after surge):")
+    for before_u, after_u in zip(
+        plan.audit_before.ups_units, plan.audit_after.ups_units, strict=True
+    ):
+        if (
+            after_u.headroom_status == HeadroomStatus.UNKNOWN
+            or before_u.surge_output_w is None
+            or after_u.surge_output_w is None
+            or after_u.surge_limit_w is None
+            or after_u.continuous_limit_w is None
+        ):
+            lines.append(f"  {after_u.ups_id}: headroom=UNKNOWN (uninstrumented)")
+        else:
+            lines.append(
+                f"  {after_u.ups_id}: {before_u.surge_output_w:.1f} -> "
+                f"{after_u.surge_output_w:.1f} W of {after_u.surge_limit_w:.1f} W surge / "
+                f"{after_u.continuous_limit_w:.1f} W cont"
+            )
+    lines.append("circuits (before -> after surge):")
+    for before_c, after_c in zip(
+        plan.audit_before.circuits, plan.audit_after.circuits, strict=True
+    ):
+        if (
+            after_c.headroom_status == HeadroomStatus.UNKNOWN
+            or before_c.surge_wall_w is None
+            or after_c.surge_wall_w is None
+        ):
+            lines.append(f"  {after_c.circuit_id}: headroom=UNKNOWN (uninstrumented UPS)")
+        else:
+            lines.append(
+                f"  {after_c.circuit_id}: {before_c.surge_wall_w:.1f} -> "
+                f"{after_c.surge_wall_w:.1f} W of {after_c.continuous_limit_w:.1f} W NEC80 "
+                f"({after_c.breaker_trip_w:.1f} W trip)"
+            )
+    lines.extend(f"violation: [{v.kind.value}] {v.message}" for v in plan.violations)
+    lines.extend(f"warning: {text}" for text in plan.warnings)
+    return "\n".join(lines) + "\n"
+
+
+def _cmd_rapl_envelope(args: argparse.Namespace) -> int:
+    fleet = RaplFleetSpec.from_dict(load_strict_json_file(args.fleet))
+    if args.audit_only:
+        audit = evaluate_fleet_rapl_envelope(fleet.circuits, fleet.ups_units, fleet.hosts)
+        if args.json:
+            payload: dict[str, Any] = {"fleet_id": fleet.fleet_id, **audit.to_dict()}
+            sys.stdout.write(dumps_strict_json(payload))
+        else:
+            sys.stdout.write(_render_rapl_audit_text(fleet.fleet_id, audit))
+        return EXIT_OK if audit.feasible else EXIT_USAGE
+
+    plan = optimize_fleet_rapl_caps(fleet.circuits, fleet.ups_units, fleet.hosts)
+    if args.json:
+        payload = {"fleet_id": fleet.fleet_id, **plan.to_dict()}
+        sys.stdout.write(dumps_strict_json(payload))
+    else:
+        sys.stdout.write(_render_rapl_plan_text(fleet.fleet_id, plan))
+    return EXIT_OK if plan.feasible else EXIT_USAGE
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="grid",
@@ -268,6 +405,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_reb.set_defaults(func=_cmd_rebalance)
 
+    p_rapl = sub.add_parser(
+        "rapl-envelope",
+        help=(
+            "Audit and co-optimize simulated RAPL PL1/PL2 surge caps offline "
+            "(exit 0=feasible, 2=infeasible or error)."
+        ),
+    )
+    p_rapl.add_argument("--fleet", required=True, help="Path to RAPL fleet JSON file.")
+    p_rapl.add_argument("--json", action="store_true", help="Write the full report as JSON.")
+    p_rapl.add_argument(
+        "--audit-only",
+        action="store_true",
+        help="Audit uncapped BIOS PL1/PL2 surge headroom without computing capped recommendations.",
+    )
+    p_rapl.set_defaults(func=_cmd_rapl_envelope)
+
     return parser
 
 
@@ -290,6 +443,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         RecursionError,
         ValueError,
         OverflowError,
+        ZeroDivisionError,
         AttributeError,
     ) as exc:
         err_payload = {"error": str(exc)}

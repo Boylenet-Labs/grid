@@ -22,6 +22,8 @@ Offline, dry-run electrical-graph constraint solver and power-aware admission/sh
   - `plan_shedding(topology, live_telemetry, running_jobs, *, now_epoch=..., history=...)` computes a deterministic minimum-disruption priority-ordered shed plan (highest `drain_order`, lowest priority tier, checkpointable first, largest freed watts first, newest start first, lexical `job_id` tie-break) with separate measured/reserved ledgers (no double-credit on dual-corded victims) while strictly protecting `P0` services and `protected_reservation` jobs.
 - **Multi-UPS Rack Rebalancer (`grid/rebalancer.py`):**
   - `plan_rebalance(circuits, ups_units, loads, ...)` proposes an ordered list of cord moves that keeps every UPS and branch circuit within limits when all loads burst to peak at once. See [Rack Rebalancing](#rack-rebalancing).
+- **RAPL PL1/PL2 Transient-Surge & Circuit-Headroom Co-Optimizer (`grid/rapl_envelope.py`):**
+  - `evaluate_fleet_rapl_envelope(...)` and `optimize_fleet_rapl_caps(...)` model heterogeneous host PSU AC efficiency, concave V/f throughput curves, thermal-throttle (`T_junction`) knees, simultaneous PL2 bursts, per-UPS continuous/surge ceilings (flagging uninstrumented UPS banks `UNKNOWN` unless explicitly bounded), and NEC 80% / breaker-trip circuit limits strictly offline. See [RAPL Surge Envelope Co-Optimization](#rapl-surge-envelope-co-optimization).
 - **Read-Only Telemetry Adapters (`grid/adapters.py`):**
   - Offline parsers for NUT `upsc` key-value output (including `DATASTALE` and `Error: Data stale`), Prometheus text exposition format, and Prometheus HTTP API vector JSON exports.
 - **Discrete-Event Trace Simulator (`grid/simulator.py`):**
@@ -57,9 +59,13 @@ python3 -m grid.cli simulate \
 # Plan UPS/circuit cord moves (add --json for the full before/after report)
 # Exit codes: 0=feasible, 2=infeasible, invalid input, or usage error.
 python3 -m grid.cli rebalance --topology examples/rack_rebalance_dual_circuit.json
+
+# Audit and co-optimize simulated RAPL PL1/PL2 transient-surge caps offline
+# Exit codes: 0=feasible, 2=infeasible, unknown telemetry, or invalid input.
+python3 -m grid.cli rapl-envelope --fleet examples/rapl_fleet_heterogeneous.json
 ```
 
-When installed into an environment (`pip install -e .`), the `grid` console entry point provides the same subcommands (`grid validate`, `grid admit`, `grid shed`, `grid simulate`, `grid rebalance`).
+When installed into an environment (`pip install -e .`), the `grid` console entry point provides the same subcommands (`grid validate`, `grid admit`, `grid shed`, `grid simulate`, `grid rebalance`, `grid rapl-envelope`).
 
 ## Rack Rebalancing
 
@@ -100,6 +106,14 @@ When no placement works, `feasible` is `false`, no moves are returned, and `bott
 If the topology file has `captured_at_epoch`, readings older than `max_telemetry_age_sec` (default 120) are rejected. Without it, the file is treated as an undated planning document.
 
 **Not modeled:** UPS conversion losses and battery recharge draw (include them in `fixed_overhead_w`), power factor, inrush, and the lasting load shift if a UPS feeding one half of a redundant pair fails.
+
+## RAPL Surge Envelope Co-Optimization
+
+Heterogeneous hosts with uncapped BIOS `PL2` turbo limits can appear well within rated power at steady-state `PL1` while simultaneously tripping UPS surge limits, NEC 80% branch-circuit limits (`1,440 W` on 15 A / `1,920 W` on 20 A), or breaker trip ceilings (`1,800 W` / `2,400 W`) during synchronized bursts.
+
+`grid/rapl_envelope.py` models each host (`HostRaplSpec`) with AC wall draw `wall_w = idle_wall_w + pkg_w / psu_efficiency`, a monotonic concave V/f throughput curve `perf_fraction(cap_w)`, and a `T_junction` thermal-throttle knee at `cooler_dissipation_w`. `optimize_fleet_rapl_caps` solves exact nested water-filling for safe per-host `PL1`/`PL2` caps that maximize aggregate effective throughput with zero UPS overload, zero branch-circuit continuous-ceiling breach (enforcing the NEC 80% continuous limit at the default `nec_continuous_factor=0.80` or any stricter `<= 0.80` setting), and zero thermal throttling. Uninstrumented UPS banks without an explicit `assumed_bounded_load_w` simulation bound are flagged `UNKNOWN` and fail closed.
+
+`RaplEnvelopePlan`, `FleetEnvelopeAudit`, and their entity status dataclasses enforce simulation-only boundary values (`simulation_only=True`, `live_actuator_writes=0`, `live_clearance_granted=False`, `speculative_credit_w=0.0`) and cross-field self-consistency invariants (`feasible` vs `violations`, headroom vs load/limits, referential completeness, and bounded-telemetry consistency) in `__post_init__`, protecting plan and audit objects against inconsistent `dataclasses.replace()` mutations.
 
 ## Provenance Multipliers
 
